@@ -208,4 +208,42 @@ model.forward` 里抛 `cumsum() ... NoneType`；逐帧回溯到 `get_dp_local_in
 `SGLANG_SCHEDULER_SKIP_ALL_GATHER=True`（该字段本就不会被填）→ 确认 DWDP 不该进
 gather 分支。修好后首个请求正常返回。
 
-<!-- APPEND_ANCHOR_3 -->
+### FIX 4a — 共享专家在 DWDP 下用 TP1（`deepseek_v2.py`）
+
+**现象.** 无独立 traceback（不崩溃），是一处**数值正确性**缺陷：DWDP 下共享专家被
+按 TP 切分却缺了后续 all-reduce，输出维度上只剩 `1/tp` 的分片，属于"能跑但结果错"
+——正是 §1.3 所说的、比崩溃更危险的隐性错误。随 FIX 5.1 一并进入 forward 后，靠
+与非 DWDP TP4 的逐行比对（而非报错）暴露。
+
+**根因.** V4 除 256 个路由专家外还有 **1 个共享专家**（所有 token 都过）。普通 TP 下
+它按 `tp_size` 切分，每 rank 只算 `1/tp_size`，再靠 MoE 之后的 **all-reduce** 把各
+分片加起来。但 DWDP 下 `should_skip_post_experts_all_reduce`（`dwdp_size>1`）返回
+True，**post-experts all-reduce 被跳过**；若此时共享专家仍是 TP 切分的，各 rank
+的输出就永久缺失 `(tp-1)/tp` 的分片。`deepseek_v2.py` 的 `_shared_expert_use_tp1`
+判定列表里**没有** DWDP 这一项。
+
+**修复 + 相关代码.** 在 `_shared_expert_use_tp1` 的条件里追加
+`or get_server_args().dwdp_size > 1`，让 DWDP 走"共享专家不切分（TP1）"这条已有
+分支——每个 rank 各自算**完整**共享专家，无需 all-reduce 即正确，与 DWDP"每 rank
+完全独立"一致：
+
+```python
+_shared_expert_use_tp1 = (
+    get_moe_a2a_backend().is_deepep()
+    ...
+    or should_use_flashinfer_cutlass_moe_fp4_allgather()
+    or get_server_args().dwdp_size > 1          # ← DWDP: 每 rank 需完整共享专家
+    or envs.SGLANG_SHARED_EXPERT_TP1.get()
+)
+```
+
+`_shared_expert_use_tp1` 为真时构造处会传 `tp_rank=0, tp_size=1`，共享专家权重不再
+分片。
+
+**定位手段.** 对照普通 TP4（连贯）与 DWDP 的 MoE 收尾：确认 DWDP 下
+`should_skip_post_experts_all_reduce` 返回 True（`communicator.py` 的
+`enable_dwdp()` = `dwdp_size>1`）→ 没有 all-reduce 兜底 → 反推共享专家必须 TP1，
+否则维度残缺。与旧仓 FIX 4 意图一致；base main 只差 DWDP 这一个 or 分支
+（`SGLANG_SHARED_EXPERT_TP1` 环境变量默认 False，不会替 DWDP 兜底）。
+
+<!-- APPEND_ANCHOR_4 -->
