@@ -142,4 +142,70 @@ self.wo_a_is_fp8 = fp8
 确认它是 BF16、其余是 FP8 → 用"按磁盘真实 dtype 决定"取代"全局开关一刀切"。修好后
 该 grep 计数归 0，服务越过权重加载进入 forward。
 
-<!-- APPEND_ANCHOR_2 -->
+### FIX 5.1 — 跳过 DP-attention 的 gather/scatter（`deepseek_v4.py`）
+
+**现象（首个 forward / prefill）.** 越过 FIX 5.2 的加载崩溃后，服务能加载权重、
+跑完 prewarm，但**第一个真实请求进 forward** 时 DP3 崩溃：
+
+```
+File ".../models/deepseek_v4.py", line 2337, in forward
+    dp_gather_replicate(input_ids_global, input_ids[:, None], forward_batch)
+File ".../layers/dp_attention.py", line 389, in get_dp_local_info
+    cumtokens = torch.cumsum(forward_batch.global_num_tokens_gpu, dim=0)
+TypeError: cumsum() received an invalid combination of arguments -
+  got (NoneType, dim=int), but expected ...
+```
+
+`Scheduler hit an exception` 后该 rank 退出。（注意：这发生在服务已打印
+readiness 之后的**首个请求**，不是启动期，所以 smoke gate 不看请求就会漏掉。）
+
+**根因.** V4 在 `enable_dp_attention + moe_a2a_backend="none"` 时，会在 MoE 前后做
+一对 **DP gather / scatter**：`DeepseekV4Model.forward` 里用 `input_ids_global` 做
+一次 `dp_gather_replicate`，`DeepseekV4DecoderLayer` 里用 `_use_tp_moe_gather` 决定
+是否 gather hidden states。DWDP 也满足 `attn_dp_size > 1 and moe_a2a_backend.is_none()`，
+于是**误入**这条 gather 分支。但 DWDP 强制 `SGLANG_SCHEDULER_SKIP_ALL_GATHER=True`，
+调度器**从不填充** `global_num_tokens_gpu`（保持 `None`）——gather 内部
+`torch.cumsum(None, ...)` 直接 `TypeError`。即便不崩，DWDP 的 token 也全程留在本
+rank，那个"全局 DP buffer"在 DWDP 下无意义。
+
+**修复 + 相关代码.** 两个入口都追加 `and get_server_args().dwdp_size <= 1`，让
+DWDP 跳过整套 gather/scatter，直接令 `input_ids_global = input_ids`（token 本就在
+本 rank）：
+
+```python
+# DeepseekV4DecoderLayer.forward — MoE 前的 hidden-states gather 开关
+_use_tp_moe_gather = (
+    not _use_cp
+    and get_parallel().attn_dp_size > 1
+    and get_moe_a2a_backend().is_none()
+    and get_server_args().dwdp_size <= 1        # ← DWDP 跳过
+)
+
+# DeepseekV4Model.forward — input_ids 的 dp_gather_replicate
+if (
+    get_parallel().attn_dp_size > 1
+    and get_moe_a2a_backend().is_none()
+    and get_server_args().dwdp_size <= 1        # ← DWDP 跳过
+):
+    input_ids_global = torch.empty((get_global_dp_buffer_len(), 1), ...)
+    dp_gather_replicate(input_ids_global, input_ids[:, None], forward_batch)
+    input_ids_global = input_ids_global.squeeze(-1)
+else:
+    input_ids_global = input_ids                # DWDP：token 在本 rank
+```
+
+> 用 `get_server_args().dwdp_size`（而非旧仓的 `get_parallel().dwdp_size`）——base
+> main 的 `ParallelContext` 没有 `dwdp_size` 属性，但周边代码（`communicator.py` /
+> `moe/utils.py` / `gpt_oss.py`）统一走 `get_server_args().dwdp_size`，与之对齐。
+
+`input_ids_global` 会继续被透传进 hash 层的 `topk(input_ids=...)`（base main 已在
+统一 forward 里做了透传），DWDP 下它等于本地 `input_ids`，语义正确——所以旧仓
+FIX 4b（hash 层补 `input_ids`）在 base main 无需单独再做。
+
+**定位手段.** 服务已 READY，但**首个请求**在 `event_loop_overlap → run_batch →
+model.forward` 里抛 `cumsum() ... NoneType`；逐帧回溯到 `get_dp_local_info` 读
+`forward_batch.global_num_tokens_gpu` 为 `None`，再对照 `_handle_dwdp` 强制的
+`SGLANG_SCHEDULER_SKIP_ALL_GATHER=True`（该字段本就不会被填）→ 确认 DWDP 不该进
+gather 分支。修好后首个请求正常返回。
+
+<!-- APPEND_ANCHOR_3 -->
