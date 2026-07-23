@@ -286,10 +286,24 @@ decoding (MTP/draft workers)"`——**DWDP 下 NextN 是 dead path**，永远不
 - 服务在 ~5min（含 DeepGEMM warmup）打印 `The server is fired up and ready to roll!`；
 - smoke：`"The capital of France is"` → `" Paris."`（连贯、切题），越过 3 处修复前
   的三种崩溃（wo_a `ValueError` / `cumsum None` / 共享专家维度残缺）；
-- **Phase 5 正确性门**：对同一条真实 SWE 记录，比对 DWDP 与"对齐并行度的非 DWDP
-  baseline"的回复，判**整体语义一致**（非逐 token）——见
-  `dwdp_verify/run_golden_diff.sh`（`NUM_PROMPTS=1`）。smoke 的 token 数不足以
-  证明正确（历史上"连贯乱码"能骗过 token 计数）。
+- **Phase 5 正确性门（已跑，PASS）**：取真实 SWE 记录
+  `django__django-13023`（136 轮多轮 + tools，prompt_sha `9f9f50b5…`，两侧字节一致），
+  贪心（temperature=0、seed=42、max_tokens=256、ignore_eos）比对
+  DWDP（`--tp 4 --dwdp-size 4`）与"对齐并行度的非 DWDP baseline"
+  （`--tp 4 --dp 4 --ep 4 --enable-dp-attention --enable-dp-lm-head
+  --moe-dense-tp-size 1 --moe-a2a-backend deepep`）：
+  - 两侧都产出**同一个 `finish` 工具调用**，定位到**同一文件同一行**
+    （`django/db/models/fields/__init__.py:1504`）、**同一修复**
+    （`except decimal.InvalidOperation:` → `except (decimal.InvalidOperation,
+    TypeError, ValueError):`）、同样的理由（对齐 `FloatField`/`IntegerField`）——
+    **整体语义完全一致**；
+  - 首个 token 分歧位 `firstdiv=78`（远超 `max_first_div=8` 门槛），
+    `dlogp≈0.137`，token 匹配率 0.32——即"晚分歧 + 低匹配率"：贪心解码把一次
+    良性 FP8 舍入翻转放大成不同后缀（措辞不同、baseline 多列了测试计数），
+    **不是** DWDP 掉专家的"早分歧"签名。`compare.py` 判 `PASS=1 FAIL=0`。
+  - 复现：`NUM_PROMPTS=1 MAX_TOKENS=256 SEED=42 bash dwdp_verify/run_golden_diff.sh`
+    （4 卡串行：baseline 起服→采样→kill→DWDP 起服→采样→kill→compare）。smoke 的
+    token 数不足以证明正确（历史上"连贯乱码"能骗过 token 计数），故以本门为准。
 
 ## 6. 一句话结论
 
