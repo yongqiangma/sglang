@@ -246,4 +246,55 @@ _shared_expert_use_tp1 = (
 否则维度残缺。与旧仓 FIX 4 意图一致；base main 只差 DWDP 这一个 or 分支
 （`SGLANG_SHARED_EXPERT_TP1` 环境变量默认 False，不会替 DWDP 兜底）。
 
-<!-- APPEND_ANCHOR_4 -->
+### FIX 6（一致性）— NextN 同样让 token 留在本 rank（`deepseek_v4_nextn.py`）
+
+**现状.** `DeepseekV4ModelNextN`（MTP / NextN draft decoder）里有一段与 FIX 5.1
+同构的 `dp_gather_partial(input_ids_global, ...)`，同样在
+`attn_dp_size > 1 and moe_a2a_backend.is_none()` 时触发。
+
+**本轮未改动的理由.** `_handle_dwdp()` 里显式
+`assert self.speculative_algorithm is None, "DWDP does not support speculative
+decoding (MTP/draft workers)"`——**DWDP 下 NextN 是 dead path**，永远不会被实例化。
+本次 verify 也未开投机采样。为遵守"最小侵入、只改真正走到的路径"，此处**不预防性
+修改**；若将来 DWDP 支持 MTP，需按 FIX 5.1 同样追加 `dwdp_size <= 1` 门控。留此
+条目仅作追溯记录。
+
+---
+
+## 4. 修复总览
+
+| # | 文件 | 类别 | 一句话 | base main 是否需改 |
+|---|------|------|--------|:---:|
+| A1 | `model_executor/model_runner.py` | A 运行时 | decode 也重置预取双缓冲 | 否（已上游） |
+| A2 | `layers/moe/dwdp/weight_manager.py` | A 运行时 | WAR 事件记到本层自己的槽 | 否（已上游） |
+| A3 | `layers/moe/fused_moe_triton/layer.py` | A 运行时 | **根因**：dispatcher `moe_ep_size` 重同步为 1 | 否（已上游） |
+| 5.2 | `models/deepseek_v4.py` | B 模型侧 | `wo_a` 按 checkpoint 真实 dtype 处理 | **是** |
+| 5.1 | `models/deepseek_v4.py` | B 模型侧 | DWDP 跳过 DP-attn gather/scatter | **是** |
+| 4a | `models/deepseek_v2.py` | B 模型侧 | DWDP 共享专家用 TP1 | **是** |
+| 6 | `models/deepseek_v4_nextn.py` | B 模型侧 | NextN gather（DWDP 下 dead path，未改） | 否（dead path） |
+
+本轮在 base main 上的实际代码改动 = **3 个 commit**（5.2 / 5.1 / 4a），顺序即上面
+的暴露顺序：起服崩（5.2）→ 首个请求崩（5.1）→ 数值残缺（4a）。每个都单独
+`get_server_args().dwdp_size` 门控，非 DWDP 路径逐字不变。
+
+## 5. 验证
+
+按"改一处 → 起服 → 看首个失败帧"收敛。最终一轮
+（`--tp 4 --dwdp-size 4 --chunked-prefill-size 16384 --max-running-requests 256
+--cuda-graph-backend-prefill=disabled`）：
+
+- 服务在 ~5min（含 DeepGEMM warmup）打印 `The server is fired up and ready to roll!`；
+- smoke：`"The capital of France is"` → `" Paris."`（连贯、切题），越过 3 处修复前
+  的三种崩溃（wo_a `ValueError` / `cumsum None` / 共享专家维度残缺）；
+- **Phase 5 正确性门**：对同一条真实 SWE 记录，比对 DWDP 与"对齐并行度的非 DWDP
+  baseline"的回复，判**整体语义一致**（非逐 token）——见
+  `dwdp_verify/run_golden_diff.sh`（`NUM_PROMPTS=1`）。smoke 的 token 数不足以
+  证明正确（历史上"连贯乱码"能骗过 token 计数）。
+
+## 6. 一句话结论
+
+base main 已吸收 DWDP 的 3 处框架级运行时正确性修复（A1/A2/A3）；本轮只需补齐
+**3 处 DeepSeek-V4 模型侧适配**——`wo_a` 按真实 dtype（起服）、DWDP 跳过 DP-attn
+gather（首个请求）、共享专家 TP1（数值）——即让 DeepSeek-V4-Flash-FP8 在
+`--tp 4 --dwdp-size 4` 下端到端产出连贯输出。所有改动严格 DWDP 门控，不回归普通
+V4，也不回归 gpt-oss 的 DWDP。
