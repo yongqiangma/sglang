@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import json
 import logging
+import os
 import time
 from contextlib import nullcontext
 from typing import (
@@ -195,6 +197,55 @@ logger = logging.getLogger(__name__)
 
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _MHC_POST_MULT_VALUE = 2.0
+
+
+@functools.lru_cache(maxsize=None)
+def _checkpoint_has_fp8_wo_a(model_path: str) -> bool:
+    """Whether the on-disk checkpoint actually stores ``*.wo_a`` as FP8.
+
+    Some DeepSeek V4 checkpoints (e.g. DeepSeek-V4-Flash-FP8) keep ``wo_a`` in
+    BF16 even though every other projection is FP8-quantized, so
+    ``_FP8_WO_A_GEMM`` must not be applied to ``wo_a`` unconditionally.
+
+    Only local directories are inspected (metadata-only, via safetensors
+    headers); anything else (HF repo id, remote URL) keeps the historical
+    "assume FP8" behavior so non-local loading is unaffected.
+    """
+    if not os.path.isdir(model_path):
+        return True
+
+    from safetensors import safe_open
+
+    def _first_wo_a_is_fp8(shard_path: str, names: Iterable[str]) -> Optional[bool]:
+        with safe_open(shard_path, framework="pt", device="cpu") as sf:
+            for name in names:
+                if name.endswith(".wo_a.weight"):
+                    return sf.get_slice(name).get_dtype() != "BF16"
+        return None
+
+    index_path = os.path.join(model_path, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path) as f:
+            weight_map = json.load(f)["weight_map"]
+        for name, shard in weight_map.items():
+            if not name.endswith(".wo_a.weight"):
+                continue
+            result = _first_wo_a_is_fp8(os.path.join(model_path, shard), [name])
+            if result is not None:
+                return result
+        return True
+
+    for entry in sorted(os.listdir(model_path)):
+        if not entry.endswith(".safetensors"):
+            continue
+        with safe_open(
+            os.path.join(model_path, entry), framework="pt", device="cpu"
+        ) as sf:
+            result = _first_wo_a_is_fp8(os.path.join(model_path, entry), sf.keys())
+        if result is not None:
+            return result
+    return True
+
 
 DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
     ("gate_up_proj", "gate_proj", 0),
@@ -436,6 +487,14 @@ class MqaAttentionBase(nn.Module):
             envs.SGLANG_OPT_FUSE_WQA_WKV.get() if fuse_wqa_wkv is None else fuse_wqa_wkv
         )
         fp8: bool = _FP8_WO_A_GEMM if wo_a_fp8 is None else wo_a_fp8
+        # Some DeepSeek V4 checkpoints (e.g. DeepSeek-V4-Flash-FP8) keep `wo_a`
+        # in BF16 even though every other projection is FP8-quantized. Only run
+        # the FP8 wo_a path when the on-disk weight really is FP8, so a BF16
+        # wo_a is built and executed in BF16 instead of crashing at weight load
+        # / deep_gemm.
+        if fp8 and not _checkpoint_has_fp8_wo_a(get_server_args().model_path):
+            fp8 = False
+        self.wo_a_is_fp8 = fp8
         reduce_results: bool = (
             (self.attn_tp_size == get_parallel().tp_size and self.attn_tp_size > 1)
             if wo_b_reduce_results is None
@@ -1232,7 +1291,7 @@ class MQALayer(MqaAttentionBase):
 
         o = o.view(o.shape[0], self.n_local_groups, -1)
 
-        if _FP8_WO_A_GEMM:
+        if self.wo_a_is_fp8:
             import deep_gemm
 
             from sglang.srt.layers import deep_gemm_wrapper
@@ -2553,6 +2612,9 @@ class DeepseekV4ForCausalLM(nn.Module):
             ]
         for layer in layers:
             attn = layer.self_attn
+            if not attn.wo_a_is_fp8:
+                # BF16 wo_a (e.g. DeepSeek-V4-Flash-FP8) has no weight_scale_inv.
+                continue
             G = attn.n_local_groups
             R = attn.o_lora_rank
             D = attn.wo_a.weight.shape[1]
@@ -2785,6 +2847,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             for name, loaded_weight in weights:
                 if (
                     _FP8_WO_A_GEMM
+                    and _checkpoint_has_fp8_wo_a(get_server_args().model_path)
                     and name.endswith(".wo_a.weight")
                     and loaded_weight.dtype != torch.float8_e4m3fn
                 ):
