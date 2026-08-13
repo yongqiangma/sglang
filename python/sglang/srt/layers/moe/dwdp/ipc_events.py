@@ -58,27 +58,44 @@ def push_nospin_debug_enabled() -> bool:
 
 
 def push_nospin_enabled() -> bool:
-    """Strict no-spin push arbitration (SGLANG_DWDP_PUSH_NOSPIN=1).
+    """Strict no-spin push scheduling (SGLANG_DWDP_PUSH_NOSPIN=1).
 
-    Receiver-clocked, zero-arbitration scheduling. No lock, no device spin, no host
-    round-trip. A fixed rotated (Latin-square) phase order makes each global round a
-    conflict-free permutation: out-degree<=1 via a single egress stream, in-degree<=1
-    via the receiver's MONOTONIC "done" landed-counter. A sender for phase k parks at
-    queue level on cuStreamWaitValue(done[R] >= threshold) before its DMA — the
-    receiver's bumped counter IS the "invitation" admitting the next writer. Losers
-    never spin; they wait at queue level (zero SM, zero host).
+    Receiver-clocked, demand-driven sending. A dedicated host sender thread polls
+    host snapshots of each receiver's monotonic counters (cons = consumed
+    generation; done[sender] = landed generation per sender) and only ENQUEUES a
+    push once both gates already pass on the host:
+      * WAR gate: the receiver freed the ring slot this generation reuses
+        (cons >= gen - war_gap, exact multi-slot wrap distances);
+      * admit gate: the rotated Latin-square phase order admits me (in-degree<=1,
+        conflict-free permutation rounds; out-degree<=1 via one egress stream).
+    The egress stream therefore never parks on a receiver that stopped consuming
+    (tail of a pass, uneven batch counts) — the earlier inline variant queued
+    cuStreamWaitValue gates on the egress stream itself and deadlocked there.
 
-    Measured on idle 4xGB200 (256MiB shard): 2.77x push NVLink BW WITH 5ms compute
-    (vs device-spin two-lock 2.52x and the recv-lock semaphore 2.26x) and 3.29x at
-    0-compute. Takes precedence over SGLANG_DWDP_PUSH_SEMAPHORE when both are set.
-    Off = the original single copy_stream, fixed peer order, no counters (bitwise-
-    unchanged path). See logs/nsys_capture/p2p_push_receiver_driven.py (sched=varC).
+    Requires depth = SGLANG_DWDP_PUSH_RUNWAY + 1 receive slots (see push_runway).
+    Measured on idle 4xGB200 (256MiB shard, sender-thread prototype): 2.99x push
+    NVLink BW with 5ms compute / 2.95x at 0-compute (runway=2) vs single-stream
+    spin 2.13x/2.26x. Takes precedence over SGLANG_DWDP_PUSH_SEMAPHORE when both
+    are set. Off = the original event path, bitwise-unchanged. See
+    logs/nsys_capture/p2p_push_sender_thread.py.
     """
     return os.environ.get("SGLANG_DWDP_PUSH_NOSPIN", "0").lower() in (
         "1",
         "true",
         "yes",
     )
+
+
+def push_runway() -> int:
+    """Sender runway for the no-spin push path (SGLANG_DWDP_PUSH_RUNWAY, default 2).
+
+    A sender may run at most `runway` generations ahead of a receiver's consume
+    clock, so each receiver keeps depth = runway + 1 physical buffer slots (the
+    generation being computed + runway in flight). RUNWAY=1 gives depth 2 — the
+    same memory footprint as the default double buffer, but a shallower pipeline.
+    Only read when push_nospin_enabled(); the default path always uses 2 slots.
+    """
+    return max(1, int(os.environ.get("SGLANG_DWDP_PUSH_RUNWAY", "2")))
 
 
 def _check(r, label: str):
@@ -269,19 +286,6 @@ class PushSemaphoreSet:
 
 # --- GPU-side monotonic counters (strict no-spin push, opt-in) ----------------
 
-# One 1-thread kernel: fence THEN bump the receiver's landed-counter by 1. The bump
-# targets the RECEIVER's memory across NVLink, so it must be system-scope or the
-# receiver's cuStreamWaitValue may never observe it. The fence orders the payload
-# copy before the counter increment (RAW visibility).
-_BUMP_KERNEL_SRC = b"""
-extern "C" __global__ void dwdp_bump_done(int *done) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        __threadfence_system();
-        atomicAdd_system(done, 1);
-    }
-}
-"""
-
 
 def _mem_handle_with_offset(ptr: int) -> Tuple[bytes, int]:
     """A CUDA IPC mem handle refers to the whole physical ALLOCATION;
@@ -309,250 +313,204 @@ def _open_mem_with_offset(shared: Tuple[bytes, int], cache: Dict[bytes, int]) ->
     return base + off
 
 
-class PushCounterSet:
-    """Strict no-spin push arbitration via monotonic stream memory-op counters.
+_COUNTER_STRIDE_WORDS = 16  # 64 B between control words (defeats false sharing)
 
-    Each rank owns two int32 vectors, one entry per double-buffer slot:
-      * done[slot] (RAW, sender->receiver): each winning sender atomicAdd_system(1)
-        after its copy lands; the receiver waits done[slot] >= gen*(N-1). Also used as
-        the receiver "invitation" clock that admits the next phase's writer.
-      * cons[slot] (WAR, receiver->sender): the receiver publishes cons[slot]=gen once
-        its compute consumed generation gen; a sender waits peer_cons[slot] >= gen-1
-        before overwriting.
-    Both counters are MONOTONIC for the process lifetime (never reset) so there is no
-    cross-process reset-ordering race; the GEQ compare is cyclic (wraparound-safe).
-    Counters live in device memory, shared cross-process via IPC mem handles. The
-    bump kernel is nvrtc-compiled to CUBIN at init. See push_nospin_enabled().
+
+class PushCounterSet:
+    """Monotonic per-sender counters driving the no-spin push sender thread.
+
+    Each rank OWNS one control block of int32 words in device memory (exchanged
+    via IPC mem handles), one word per 64 B stride:
+      * word 0            : cons         — generation my compute has consumed
+                                           (WAR release, receiver -> senders)
+      * word 1 + sender   : done[sender] — generation whose payload from `sender`
+                                           landed in my buffers (RAW publish)
+    Every word has exactly ONE writer (the receiver writes cons, each sender
+    writes only its own done word on the peer), so plain cuStreamWriteValue32
+    suffices — this replaces the earlier per-slot aggregate counter and its
+    atomicAdd_system bump kernel. The DEFAULT write flag fences prior payload
+    copies before the counter update (RAW visibility). All counters are
+    MONOTONIC for the process lifetime (never reset) so there is no
+    cross-process reset-ordering race; the GEQ compare is wraparound-safe.
+
+    Roles:
+      * receiver (main thread, compute stream): wait_all_landed, publish_consume
+      * sender (NospinSenderThread, host poll + egress stream): snapshot,
+        war_guard (device backstop), signal_done
+    See push_nospin_enabled() and weight_manager_push.NospinSenderThread.
     """
 
     def __init__(
         self,
         dwdp_rank: int,
         dwdp_size: int,
-        num_buffers: int,
         device_id: int,
         group: Optional[dist.ProcessGroup] = None,
     ) -> None:
         self._dwdp_rank = dwdp_rank
         self._dwdp_size = dwdp_size
-        self._num_buffers = num_buffers
         self._device_id = device_id
         self._debug = push_nospin_debug_enabled()
-        self._bump_fn = self._compile_bump(device_id)
+        self._num_words = 1 + dwdp_size
 
-        dev = f"cuda:{device_id}"
-        # My counters (receiver role). Keep tensors alive for the process lifetime.
-        self._done = torch.zeros(num_buffers, dtype=torch.int32, device=dev)
-        self._cons = torch.zeros(num_buffers, dtype=torch.int32, device=dev)
-        self._done_ptr = int(self._done.data_ptr())
-        self._cons_ptr = int(self._cons.data_ptr())
+        dev = torch.device("cuda", device_id)
+        # My control block (receiver role): zero-initialised (generations count
+        # from 1). Keep the tensor alive for the process lifetime.
+        self._ctrl = torch.zeros(
+            self._num_words * _COUNTER_STRIDE_WORDS, dtype=torch.int32, device=dev
+        )
+        self._ctrl_ptr = int(self._ctrl.data_ptr())
+        self._block_bytes = self._ctrl.numel() * 4
 
-        # Peer counter base pointers (opened after exchange): peer -> device ptr.
-        self._peer_done: Dict[int, int] = {}
-        self._peer_cons: Dict[int, int] = {}
+        # Pinned staging buffer + aux stream for host-side snapshots of PEER
+        # blocks (the sender thread polls these; a few hundred bytes DtoH).
+        self._snap = torch.zeros(
+            self._num_words * _COUNTER_STRIDE_WORDS,
+            dtype=torch.int32,
+            pin_memory=True,
+        )
+        self._snap_ptr = int(self._snap.data_ptr())
+        self._snap_view = self._snap.numpy()
+        self._aux_stream = torch.cuda.Stream(device=dev)
+
+        # Peer control block base pointers (opened after exchange).
+        self._peer_ctrl: Dict[int, int] = {}
         self._open_cache: Dict[bytes, int] = {}
-
-        # Generation bookkeeping (host-side, per (peer, slot) sender / per-slot recv).
-        self._push_gen: Dict[Tuple[int, int], int] = {
-            (p, s): 0
-            for p in range(dwdp_size)
-            if p != dwdp_rank
-            for s in range(num_buffers)
-        }
-        self._consume_gen: List[int] = [0] * num_buffers
 
         if group is not None:
             self._exchange(group)
 
     @staticmethod
-    def _compile_bump(device_id: int):
-        from cuda.bindings import nvrtc
+    def _cons_offset() -> int:
+        return 0
 
-        def nvck(r, lbl):
-            err = r[0] if isinstance(r, tuple) else r
-            if err != nvrtc.nvrtcResult.NVRTC_SUCCESS:
-                raise RuntimeError(f"{lbl}: {err}")
-            return r[1] if isinstance(r, tuple) and len(r) > 1 else None
-
-        prog = nvck(
-            nvrtc.nvrtcCreateProgram(_BUMP_KERNEL_SRC, b"dwdp_bump.cu", 0, [], []),
-            "nvrtcCreateProgram(bump)",
-        )
-        major = _check(
-            cuda.cuDeviceGetAttribute(
-                cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-                device_id,
-            ),
-            "ccmajor",
-        )
-        minor = _check(
-            cuda.cuDeviceGetAttribute(
-                cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-                device_id,
-            ),
-            "ccminor",
-        )
-        opt = bytes(f"--gpu-architecture=sm_{major}{minor}", "ascii")
-        res = nvrtc.nvrtcCompileProgram(prog, 1, [opt])
-        if (res[0] if isinstance(res, tuple) else res) != nvrtc.nvrtcResult.NVRTC_SUCCESS:
-            logsz = nvck(nvrtc.nvrtcGetProgramLogSize(prog), "logsize")
-            buf = b" " * logsz
-            nvrtc.nvrtcGetProgramLog(prog, buf)
-            raise RuntimeError(
-                "nvrtc compile of DWDP bump kernel failed:\n"
-                f"{buf.decode(errors='replace')}"
-            )
-        # Emit CUBIN (SASS), not PTX: on boxes where nvrtc is newer than the driver,
-        # the driver's PTX JIT rejects nvrtc's PTX version
-        # (CUDA_ERROR_UNSUPPORTED_PTX_VERSION). A CUBIN for this exact sm_XX loads
-        # directly, bypassing the JIT. We compile per-rank for the local GPU.
-        cubinsz = nvck(nvrtc.nvrtcGetCUBINSize(prog), "cubinsize")
-        cubin = b" " * cubinsz
-        nvck(nvrtc.nvrtcGetCUBIN(prog, cubin), "getcubin")
-        mod = _check(cuda.cuModuleLoadData(cubin), "moduleLoad(bump)")
-        return _check(cuda.cuModuleGetFunction(mod, b"dwdp_bump_done"), "getfn bump")
+    @staticmethod
+    def _done_offset(sender_rank: int) -> int:
+        return (1 + sender_rank) * _COUNTER_STRIDE_WORDS * 4
 
     def _exchange(self, group: dist.ProcessGroup) -> None:
         cpu_group = group.cpu_group
-        my_payload = {
-            "done": _mem_handle_with_offset(self._done_ptr),
-            "cons": _mem_handle_with_offset(self._cons_ptr),
-        }
+        my_payload = _mem_handle_with_offset(self._ctrl_ptr)
         all_payloads = [None] * self._dwdp_size
         dist.all_gather_object(all_payloads, my_payload, group=cpu_group)
         for peer in range(self._dwdp_size):
             if peer == self._dwdp_rank:
                 continue
-            self._peer_done[peer] = _open_mem_with_offset(
-                all_payloads[peer]["done"], self._open_cache
-            )
-            self._peer_cons[peer] = _open_mem_with_offset(
-                all_payloads[peer]["cons"], self._open_cache
+            self._peer_ctrl[peer] = _open_mem_with_offset(
+                all_payloads[peer], self._open_cache
             )
 
-    def _bump(self, done_ptr: int, stream: torch.cuda.Stream) -> None:
-        p = ctypes.c_void_p(int(done_ptr))
-        arg = (ctypes.c_void_p * 1)(
-            ctypes.cast(ctypes.pointer(p), ctypes.c_void_p).value
-        )
-        _check(
-            cuda.cuLaunchKernel(
-                self._bump_fn, 1, 1, 1, 1, 1, 1, 0, int(stream.cuda_stream),
-                ctypes.addressof(arg), 0,
-            ),
-            "launch dwdp bump kernel",
-        )
+    # --- receiver role (main thread, compute stream) ---
 
-    # --- sender role (writing INTO peer's slot) ---
-
-    def war_wait(self, peer_rank: int, buf_idx: int, stream: torch.cuda.Stream) -> int:
-        """WAR: block `stream` until peer consumed my previous generation of this slot.
-        Advances my push generation and returns it (the generation this push writes)."""
-        self._push_gen[(peer_rank, buf_idx)] += 1
-        gen = self._push_gen[(peer_rank, buf_idx)]
+    def wait_all_landed(self, gen: int, stream: torch.cuda.Stream) -> None:
+        """RAW gate: block `stream` until every sender's generation-`gen` payload
+        has landed in my buffers (done[sender] >= gen for all senders)."""
         if self._debug:
             logger.info(
-                f"[nospin-debug] war_wait rank={self._dwdp_rank} peer={peer_rank} "
-                f"buf={buf_idx} wait_cons>={gen - 1} (this push's gen={gen})"
+                f"[nospin-debug] wait_all_landed rank={self._dwdp_rank} gen={gen}"
             )
-        _check(
-            cuda.cuStreamWaitValue32(
-                int(stream.cuda_stream),
-                self._peer_cons[peer_rank] + buf_idx * 4,
-                gen - 1,
-                _WAIT_GEQ,
-            ),
-            f"war_wait r{peer_rank} b{buf_idx}",
-        )
-        return gen
-
-    def admit_wait(
-        self, peer_rank: int, buf_idx: int, phase: int, gen: int,
-        stream: torch.cuda.Stream,
-    ) -> None:
-        """Invitation gate: block `stream` until peer's done counter shows the
-        phase-(phase-1) writer of this generation landed. done>= (gen-1)*(N-1)+(phase-1).
-        phase is 1-based over the (N-1) targets. For phase 1 the threshold is just the
-        prior generation's completion (fully consistent with the WAR release)."""
-        threshold = (gen - 1) * (self._dwdp_size - 1) + (phase - 1)
-        _check(
-            cuda.cuStreamWaitValue32(
-                int(stream.cuda_stream),
-                self._peer_done[peer_rank] + buf_idx * 4,
-                threshold,
-                _WAIT_GEQ,
-            ),
-            f"admit_wait r{peer_rank} b{buf_idx} phase{phase}",
-        )
-
-    def signal_done(self, peer_rank: int, buf_idx: int, stream: torch.cuda.Stream) -> None:
-        """RAW: after my copy into peer's slot is enqueued, bump peer's done counter."""
-        if self._debug:
-            gen = self._push_gen[(peer_rank, buf_idx)]
-            logger.info(
-                f"[nospin-debug] signal_done rank={self._dwdp_rank} -> peer={peer_rank} "
-                f"buf={buf_idx} gen={gen}"
+        for sender in range(self._dwdp_size):
+            if sender == self._dwdp_rank:
+                continue
+            _check(
+                cuda.cuStreamWaitValue32(
+                    int(stream.cuda_stream),
+                    self._ctrl_ptr + self._done_offset(sender),
+                    gen,
+                    _WAIT_GEQ,
+                ),
+                f"wait_all_landed s{sender} g{gen}",
             )
-        self._bump(self._peer_done[peer_rank] + buf_idx * 4, stream)
 
-    # --- receiver role (my own slot) ---
-
-    def wait_all_landed(self, buf_idx: int, stream: torch.cuda.Stream) -> None:
-        """RAW gate: wait until all (N-1) senders' writes for the current generation of
-        my slot have landed. done[slot] >= gen*(N-1) (monotonic)."""
-        self._consume_gen[buf_idx] += 1
-        gen = self._consume_gen[buf_idx]
+    def publish_consume(self, gen: int, stream: torch.cuda.Stream) -> None:
+        """WAR release: publish that my compute consumed generation `gen`, so
+        senders may overwrite the ring slot it occupied."""
         if self._debug:
             logger.info(
-                f"[nospin-debug] wait_all_landed rank={self._dwdp_rank} buf={buf_idx} "
-                f"wait_done>={gen * (self._dwdp_size - 1)} (my consume gen={gen})"
-            )
-        _check(
-            cuda.cuStreamWaitValue32(
-                int(stream.cuda_stream),
-                self._done_ptr + buf_idx * 4,
-                gen * (self._dwdp_size - 1),
-                _WAIT_GEQ,
-            ),
-            f"wait_all_landed b{buf_idx}",
-        )
-
-    def publish_consume(self, buf_idx: int, stream: torch.cuda.Stream) -> None:
-        """WAR release: publish that my compute consumed this generation of my slot, so
-        senders may fill the next generation. cons[slot] = gen (matches wait_all_landed)."""
-        gen = self._consume_gen[buf_idx]
-        if self._debug:
-            logger.info(
-                f"[nospin-debug] publish_consume rank={self._dwdp_rank} buf={buf_idx} gen={gen}"
+                f"[nospin-debug] publish_consume rank={self._dwdp_rank} gen={gen}"
             )
         _check(
             cuda.cuStreamWriteValue32(
                 int(stream.cuda_stream),
-                self._cons_ptr + buf_idx * 4,
+                self._ctrl_ptr + self._cons_offset(),
                 gen,
                 _WRITE_VALUE,
             ),
-            f"publish_consume b{buf_idx}",
+            f"publish_consume g{gen}",
         )
 
-    def prime_consume(self, stream: torch.cuda.Stream) -> None:
-        """Pre-publish consume=0 for every slot so the very first push's WAR wait
-        (peer_cons >= 0) is satisfied immediately (they start at 0 already; this is a
-        no-op ordering anchor kept for symmetry with the event path)."""
-        for b in range(self._num_buffers):
-            _check(
-                cuda.cuStreamWriteValue32(
-                    int(stream.cuda_stream), self._cons_ptr + b * 4, 0, _WRITE_VALUE
-                ),
-                f"prime_consume b{b}",
+    # --- sender role (NospinSenderThread: host poll + egress stream) ---
+
+    def snapshot(self, peer_rank: int) -> Tuple[int, List[int]]:
+        """Host-side poll of `peer_rank`'s control block: returns (cons, done)
+        with done indexed by sender rank. Staleness is safe — the counters are
+        monotonic, so a stale value can only DEFER a send, never admit a wrong
+        one. Called only from the single sender thread (shared staging buffer)."""
+        _check(
+            cuda.cuMemcpyDtoHAsync(
+                self._snap_ptr,
+                self._peer_ctrl[peer_rank],
+                self._block_bytes,
+                int(self._aux_stream.cuda_stream),
+            ),
+            f"snapshot r{peer_rank}",
+        )
+        _check(
+            cuda.cuStreamSynchronize(int(self._aux_stream.cuda_stream)),
+            "snapshot sync",
+        )
+        cons = int(self._snap_view[0])
+        done = [
+            int(self._snap_view[(1 + s) * _COUNTER_STRIDE_WORDS])
+            for s in range(self._dwdp_size)
+        ]
+        return cons, done
+
+    def war_guard(
+        self, peer_rank: int, threshold: int, stream: torch.cuda.Stream
+    ) -> None:
+        """Device-level WAR backstop: block `stream` until peer cons >= threshold.
+        The sender thread only enqueues after the same gate passed on a host
+        snapshot, so this wait is normally already satisfied — it makes the
+        payload DMA provably ordered behind the consume even if the host raced."""
+        if threshold <= 0:
+            return
+        _check(
+            cuda.cuStreamWaitValue32(
+                int(stream.cuda_stream),
+                self._peer_ctrl[peer_rank] + self._cons_offset(),
+                threshold,
+                _WAIT_GEQ,
+            ),
+            f"war_guard r{peer_rank} t{threshold}",
+        )
+
+    def signal_done(
+        self, peer_rank: int, gen: int, stream: torch.cuda.Stream
+    ) -> None:
+        """RAW publish: after my generation-`gen` payload copies are enqueued on
+        `stream`, set MY done word on the peer to `gen` (the DEFAULT write flag
+        fences the payload writes before the counter update)."""
+        if self._debug:
+            logger.info(
+                f"[nospin-debug] signal_done rank={self._dwdp_rank} -> "
+                f"peer={peer_rank} gen={gen}"
             )
+        _check(
+            cuda.cuStreamWriteValue32(
+                int(stream.cuda_stream),
+                self._peer_ctrl[peer_rank] + self._done_offset(self._dwdp_rank),
+                gen,
+                _WRITE_VALUE,
+            ),
+            f"signal_done r{peer_rank} g{gen}",
+        )
 
     def release(self) -> None:
         for base in set(self._open_cache.values()):
             cuda.cuIpcCloseMemHandle(base)
         self._open_cache.clear()
-        self._peer_done.clear()
-        self._peer_cons.clear()
+        self._peer_ctrl.clear()
 
 
 
@@ -629,13 +587,13 @@ class IpcEventSet:
             self._counters = PushCounterSet(
                 dwdp_rank=dwdp_rank,
                 dwdp_size=dwdp_size,
-                num_buffers=num_buffers,
                 device_id=torch.cuda.current_device(),
                 group=group,
             )
             logger.info(
-                f"IpcEventSet rank={dwdp_rank}: strict NO-SPIN push counters ENABLED "
-                f"(receiver-clocked Latin-square, {num_buffers} buffers, 0 SM/host/lock)"
+                f"IpcEventSet rank={dwdp_rank}: NO-SPIN push counters ENABLED "
+                f"(per-sender monotonic words, sender-thread driven, "
+                f"{num_buffers} ring slots)"
             )
         elif mode == "push" and push_semaphore_enabled():
             self._semaphore = PushSemaphoreSet(
@@ -752,44 +710,13 @@ class IpcEventSet:
         return self._counters is not None
 
     # --- No-spin counter path (push mode, opt-in) -----------------------------
-    # These delegate to PushCounterSet; they raise if the counters are off (callers
-    # must gate on has_counters). Kept on IpcEventSet so weight_manager_push talks to
-    # one object regardless of which arbitration path is active.
 
-    def counter_war_wait(
-        self, peer_rank: int, buf_idx: int, stream: torch.cuda.Stream
-    ) -> int:
-        """WAR: wait peer consumed my previous generation; returns this push's gen."""
-        return self._counters.war_wait(peer_rank, buf_idx, stream)
-
-    def counter_admit_wait(
-        self, peer_rank: int, buf_idx: int, phase: int, gen: int,
-        stream: torch.cuda.Stream,
-    ) -> None:
-        """Invitation gate: wait peer's done counter admits my phase-k write."""
-        self._counters.admit_wait(peer_rank, buf_idx, phase, gen, stream)
-
-    def counter_signal_done(
-        self, peer_rank: int, buf_idx: int, stream: torch.cuda.Stream
-    ) -> None:
-        """RAW: bump peer's done counter after my copy is enqueued."""
-        self._counters.signal_done(peer_rank, buf_idx, stream)
-
-    def counter_wait_all_landed(
-        self, buf_idx: int, stream: torch.cuda.Stream
-    ) -> None:
-        """RAW gate: wait all (N-1) senders' writes for my slot's generation landed."""
-        self._counters.wait_all_landed(buf_idx, stream)
-
-    def counter_publish_consume(
-        self, buf_idx: int, stream: torch.cuda.Stream
-    ) -> None:
-        """WAR release: publish my compute consumed this generation of my slot."""
-        self._counters.publish_consume(buf_idx, stream)
-
-    def counter_prime_consume(self, stream: torch.cuda.Stream) -> None:
-        """Pre-publish consume=0 for all slots (ordering anchor for first push)."""
-        self._counters.prime_consume(stream)
+    @property
+    def counters(self) -> "PushCounterSet":
+        """The PushCounterSet backing the no-spin path. Callers gate on
+        has_counters; the sender thread and the receiver hooks drive it
+        directly (see weight_manager_push)."""
+        return self._counters
 
     def acquire_peer_lock(
         self, peer_rank: int, buf_idx: int, stream: torch.cuda.Stream

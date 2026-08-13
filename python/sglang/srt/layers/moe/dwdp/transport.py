@@ -336,10 +336,11 @@ class DWDPTransport:
         # (all_ranks_ok) regardless of list length, so a single call keeps the
         # collective count symmetric across ranks even when slot page counts
         # differ (pre/post regions round up to a page independently per rank).
-        slot_page_counts = [page_pool.num_pages(slot) for slot in range(2)]
+        num_slots = page_pool.num_slots
+        slot_page_counts = [page_pool.num_pages(slot) for slot in range(num_slots)]
         flat_handles = [
             page_pool.page_handle(slot, pi)
-            for slot in range(2)
+            for slot in range(num_slots)
             for pi in range(slot_page_counts[slot])
         ]
         flat_fb, _, use_fabric = export_shareable_handles(flat_handles, cpu_group, rank)
@@ -355,7 +356,7 @@ class DWDPTransport:
             )
         my_page_handles_bytes = []
         cursor = 0
-        for slot in range(2):
+        for slot in range(num_slots):
             n = slot_page_counts[slot]
             my_page_handles_bytes.append(list(flat_fb[cursor : cursor + n]))
             cursor += n
@@ -450,7 +451,7 @@ class DWDPTransport:
         """
         # Import and map each slot's pages into contiguous VA
         imported_slot_vas = []  # [(va_base, total_size), ...]
-        for slot in range(2):
+        for slot in range(len(peer_page_handles)):
             page_handle_bytes_list = peer_page_handles[slot]
             num_pages = len(page_handle_bytes_list)
             if num_pages == 0:

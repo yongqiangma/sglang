@@ -272,6 +272,7 @@ decoding (MTP/draft workers)"`——**DWDP 下 NextN 是 dead path**，永远不
 | 5.1 | `models/deepseek_v4.py` | B 模型侧 | DWDP 跳过 DP-attn gather/scatter | **是** |
 | 4a | `models/deepseek_v2.py` | B 模型侧 | DWDP 共享专家用 TP1 | **是** |
 | 6 | `models/deepseek_v4_nextn.py` | B 模型侧 | NextN gather（DWDP 下 dead path，未改） | 否（dead path） |
+| 7 | `layers/moe/dwdp/`（6 文件） | A 框架性能 | push 无自旋重设计：发送线程 + 单调计数 + runway 环（见 §7） | **是**（本仓新增） |
 
 本轮在 base main 上的实际代码改动 = **3 个 commit**（5.2 / 5.1 / 4a），顺序即上面
 的暴露顺序：起服崩（5.2）→ 首个请求崩（5.1）→ 数值残缺（4a）。每个都单独
@@ -312,3 +313,63 @@ base main 已吸收 DWDP 的 3 处框架级运行时正确性修复（A1/A2/A3�
 gather（首个请求）、共享专家 TP1（数值）——即让 DeepSeek-V4-Flash-FP8 在
 `--tp 4 --dwdp-size 4` 下端到端产出连贯输出。所有改动严格 DWDP 门控，不回归普通
 V4，也不回归 gpt-oss 的 DWDP。
+
+---
+
+## 7. FIX 7 — push 无自旋重设计：发送线程 + 单调计数 + runway 环（TES-13 带宽优化）
+
+类别：**A（框架级，模型无关）**，但属**性能优化**而非正确性修复；全部改动收敛在
+`python/sglang/srt/layers/moe/dwdp/`，由 `SGLANG_DWDP_PUSH_NOSPIN=1` 门控
+（默认关，关闭时所有路径逐字节不变）。
+
+**现象.** push 模式带宽利用不足：sender 在每层推送前要 WAR-等待 receiver 的
+consume，等待排在拷贝流上，拷贝流大部分时间 parked。第一版内联 no-spin
+（varC，per-slot 聚合计数 + atomicAdd bump kernel，随 `cfa7d99996` 提交）在
+**收尾阶段死锁**：4 卡各 rank 停止消费的代数不同（pass 尾部 / 请求间隙），egress
+流上已排队的 admit 等待永远不满足，`cuStreamSynchronize` 卡死。
+
+**根因.** varC 把"何时允许发下一代"的谓词（WAR + 拉丁方 admit）用
+`cuStreamWaitValue32` **预先排到 egress 流上**，而谓词成立依赖 receiver 的
+**未来** consume。一旦某 receiver 先于别人停止消费，队列里的等待成为悬空条件，
+egress 流被构造性地永久阻塞。本质教训：**"未来才成立"的条件不能入队**，只能在
+host 侧判定成立后才提交工作。
+
+**修复 + 相关代码.** 三层重构，6 个文件：
+
+1. 控制面（`ipc_events.py`）：`PushCounterSet` 重写为 **per-sender 单调计数**。
+   每 rank 持有一个控制块：word0 = `cons`（我消费到的代数），word 1+s =
+   `done[s]`（sender s 落地到我这里的代数），每词 64 B stride、**恰好单写者**，
+   因此普通 `cuStreamWriteValue32`（DEFAULT flag 先 fence payload 再写计数）
+   即可，删除了 varC 的 atomicAdd_system bump kernel。控制块经既有
+   `_mem_handle_with_offset`/`_open_mem_with_offset` IPC 交换；sender 侧
+   `snapshot()` 经辅助流 DtoH 到 pinned 内存做 host 轮询（单调性保证"读旧值只会
+   推迟发送，不会错误放行"）。
+2. 数据面（`weight_manager_push.py`）：新增 **`NospinSenderThread`** —— 每 rank
+   一个 host 发送线程，先在 host 快照上判定 WAR（`cons >= gen − gap`）与旋转
+   拉丁方 admit（同一 receiver 入度 ≤ 1）**都已成立**，才把
+   `cuMemcpyDtoDAsync`（`_build_push_plan` 预展开的裸指针拷贝计划）入队专用
+   egress 流并 `signal_done`。egress 流上不存在任何可能不满足的等待，**收尾死锁
+   在构造上不可能**；`war_guard` 仅作 device 端保底。空转时 `sleep(50µs)` 是
+   idle-only 的 CPU 让步（唤醒条件是远端 GPU 的计数写入，host 侧没有可挂起的
+   通知源；若改回 stream 阻塞等待即重新引入 varC 的死锁）。
+3. 缓冲（`weight_buffer.py`/`page_pool.py`/`transport.py`/`dwdp_manager.py`）：
+   接收缓冲从固定双槽 ping-pong 泛化为 **depth = `SGLANG_DWDP_PUSH_RUNWAY`+1**
+   槽（默认 2+1=3），层静态绑定 `moe_order % depth`；跨 pass 回绕的 WAR 距离由
+   `_compute_war_gaps` 精确给出（L=5, depth=3 → `[2, 2, 5, 3, 3]`）。
+   主线程钩子退化为队列级计数操作：`wait_prefetch` → `wait_all_landed(gen)`，
+   `record_compute_and_prefetch_next` → `publish_consume(gen)`，`prefetch_layer`
+   成为 no-op，`prefetch_first_layers` 启动发送线程；`_check_gen_layer` 把
+   partial pass 造成的代数/层失步转成硬错误（否则会静默串权重）。
+
+**定位手段.**
+- varC 死锁：在独立 4 进程原型上复现非对称尾部（rank0 跑 60 代、其余 8 代即停）
+  必挂；对入队等待做谓词分析——等待的满足依赖对端未来动作，属构造性死锁，与
+  超时/调参无关，必须换时钟源（receiver-clocked → sender-thread-clocked）。
+- 新设计先在原型验证（对称 100 代 × runway 1/2/3 × L∈{5,6} 全 PASS、非对称不挂、
+  带宽 plumbing 28.6 GB/s、5ms 假计算下 2.99x 于双槽基线），再移植生产类。
+- 仓库根 `test_push_nospin_integration.py`（4 进程 × 4 卡，直接驱动生产
+  `PushCounterSet` + `NospinSenderThread`）：对称正确性（每代逐 stamp 校验后才
+  publish）runway 1/2/3 × L=5、runway 2 × L=6 全 PASS；非对称尾部回归
+  （varC 的死锁场景）PASS 不挂。
+- 服务级验证（`run_verify.sh` smoke NOSPIN=0/1、Phase-5 golden diff）与性能
+  A/B 需 4 卡空闲，待卡后执行。

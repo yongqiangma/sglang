@@ -5,26 +5,177 @@ Cross-rank WAR (star-shaped, no forwarding chain). Each iter:
   sender role: WAR-wait each peer's consume -> push my home shard -> record push_ev
   receiver role: RAW-wait all senders' push -> compute -> record consume_ev
 
-Reference: logs/nsys_capture/p2p_push_4proc.py
+No-spin path (SGLANG_DWDP_PUSH_NOSPIN=1): sending is instead driven by a
+dedicated host thread (NospinSenderThread). The receive buffer is a ring of
+depth = SGLANG_DWDP_PUSH_RUNWAY + 1 slots with layers statically bound to
+moe_order % depth; the thread follows each receiver's monotonic consume clock
+and only ENQUEUES a push once its WAR and Latin-square admit gates already
+pass on a host snapshot, so the egress stream never parks (no tail deadlock).
+The main-thread hooks reduce to queue-level counter ops: wait_prefetch waits
+the per-sender done words, record_compute publishes the consume counter.
+
+Reference: logs/nsys_capture/p2p_push_4proc.py (event path),
+logs/nsys_capture/p2p_push_sender_thread.py (no-spin prototype)
 """
 
 from __future__ import annotations
 
 import bisect
 import logging
+import threading
 import time
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
+from cuda.bindings import driver as cuda
 
-from sglang.srt.layers.moe.dwdp.ipc_events import IpcEventSet
+from sglang.srt.layers.moe.dwdp.ipc_events import (
+    IpcEventSet,
+    PushCounterSet,
+    _check,
+)
 from sglang.srt.layers.moe.dwdp.layout import PeerRanges, lookup_owner
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
 logger = logging.getLogger(__name__)
 
 _XFER_LOG_INTERVAL_S = 20.0
+
+
+def _compute_war_gaps(num_steps: int, depth: int) -> List[int]:
+    """WAR distance (in generations) before each MoE step's slot is reused.
+
+    With layers statically bound to slot moe_order % depth, step i's slot was
+    last used depth generations ago WITHIN a pass (i >= depth), but for the
+    first `depth` steps of a pass the previous occupant is the LAST user of
+    that slot in the previous pass — j = i + depth*((num_steps-1-i)//depth)
+    steps into that pass — giving gap = i + num_steps - j. Sending generation
+    g therefore requires cons >= g - gap[(g-1) % num_steps].
+    """
+    gaps = []
+    for i in range(num_steps):
+        if i >= depth:
+            gaps.append(depth)
+        else:
+            j = i + depth * ((num_steps - 1 - i) // depth)
+            gaps.append(i + num_steps - j)
+    return gaps
+
+
+class NospinSenderThread:
+    """Demand-driven push feeder for the no-spin path (one per rank).
+
+    Polls host snapshots of every receiver's counters and enqueues, on a
+    dedicated egress stream, only pushes whose WAR gate (receiver freed the
+    ring slot) and admit gate (rotated Latin-square order: in-degree <= 1 per
+    receiver) ALREADY pass. Not-ready peers are skipped, so the egress stream
+    never parks behind a receiver that stopped consuming — the tail-of-pass
+    deadlock of the inline variant cannot occur. sleep(poll_interval_s) is an
+    idle-only CPU throttle (a full sweep found no admissible work), not a
+    synchronization mechanism: the wake conditions are remote-GPU counter
+    writes that produce no host-side notification to block on.
+    """
+
+    def __init__(
+        self,
+        counters: PushCounterSet,
+        dwdp_rank: int,
+        dwdp_size: int,
+        depth: int,
+        num_steps: int,
+        enqueue_payload: Callable[[int, int, torch.cuda.Stream], None],
+        device_id: int,
+        poll_interval_s: float = 5e-5,
+    ) -> None:
+        self._counters = counters
+        self._dwdp_rank = dwdp_rank
+        self._dwdp_size = dwdp_size
+        self._num_steps = num_steps
+        self._enqueue_payload = enqueue_payload
+        self._device_id = device_id
+        self._poll_interval_s = poll_interval_s
+
+        self._gaps = _compute_war_gaps(num_steps, depth)
+        # My rotated Latin-square targets; enumerating 1-based gives my global
+        # phase for each receiver (phase of sender q at receiver p: (p-q)%N).
+        self._order = [
+            (dwdp_rank + k) % dwdp_size for k in range(1, dwdp_size)
+        ]
+        # Next generation to push, per receiver (generations count from 1).
+        self._push_gen: Dict[int, int] = {p: 1 for p in self._order}
+
+        self._egress = torch.cuda.Stream(device=torch.device("cuda", device_id))
+        self._stop = threading.Event()
+        self._failed = False
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def failed(self) -> bool:
+        return self._failed
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name=f"dwdp-nospin-sender-r{self._dwdp_rank}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self, join_timeout: float = 5.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=join_timeout)
+            self._thread = None
+
+    def _war_threshold(self, gen: int) -> int:
+        return max(0, gen - self._gaps[(gen - 1) % self._num_steps])
+
+    def _admit_ok(self, peer: int, gen: int, done: List[int]) -> bool:
+        my_phase = (peer - self._dwdp_rank) % self._dwdp_size
+        for q in range(self._dwdp_size):
+            if q == peer or q == self._dwdp_rank:
+                continue
+            q_phase = (peer - q) % self._dwdp_size
+            need = gen if q_phase < my_phase else gen - 1
+            if done[q] < need:
+                return False
+        return True
+
+    def _run(self) -> None:
+        try:
+            torch.cuda.set_device(self._device_id)
+            while not self._stop.is_set():
+                progressed = False
+                for peer in self._order:
+                    # One snapshot per peer per sweep; monotonic counters make
+                    # staleness safe (it can only defer a send).
+                    cons, done = self._counters.snapshot(peer)
+                    gen = self._push_gen[peer]
+                    while (
+                        cons >= self._war_threshold(gen)
+                        and self._admit_ok(peer, gen, done)
+                    ):
+                        threshold = self._war_threshold(gen)
+                        # Device-level WAR backstop (host already checked).
+                        self._counters.war_guard(peer, threshold, self._egress)
+                        self._enqueue_payload(peer, gen, self._egress)
+                        self._counters.signal_done(peer, gen, self._egress)
+                        # My own done advance admits nothing for ME at this
+                        # peer; other senders' done values stay snapshotted
+                        # (conservative), so re-check with the same snapshot.
+                        self._push_gen[peer] = gen + 1
+                        gen += 1
+                        progressed = True
+                if not progressed:
+                    time.sleep(self._poll_interval_s)
+        except Exception:
+            self._failed = True
+            logger.exception(
+                f"DWDP no-spin sender thread rank={self._dwdp_rank} FAILED; "
+                f"receivers waiting on this rank's pushes will stall"
+            )
 
 
 class DWDPWeightManagerPush:
@@ -58,13 +209,13 @@ class DWDPWeightManagerPush:
         device = torch.device("cuda", weight_buffer.device_id)
         self._copy_stream = torch.cuda.Stream(device=device)
 
-        # Strict no-spin arbitration (SGLANG_DWDP_PUSH_NOSPIN=1) takes precedence over
-        # the semaphore. It uses a SINGLE egress stream (out-degree<=1) plus a fixed
-        # rotated Latin-square phase order, and admits each write via the receiver's
-        # monotonic "done" counter (in-degree<=1) — zero lock, spin, or host round-trip.
-        # When the GPU-side receive semaphore is on (and no-spin is off), each peer gets
-        # its own copy stream so senders write whichever target they can lock first.
-        # Both off => single copy_stream, fixed order (original path, unchanged).
+        # No-spin push (SGLANG_DWDP_PUSH_NOSPIN=1) takes precedence over the
+        # semaphore: sending is delegated to NospinSenderThread (set up below,
+        # once the home-shard range is known) and the main-thread hooks reduce
+        # to counter waits/publishes. When the GPU-side receive semaphore is on
+        # (and no-spin is off), each peer gets its own copy stream so senders
+        # write whichever target they can lock first. Both off => single
+        # copy_stream, fixed order (original path, unchanged).
         self._use_nospin = self._ipc_events.has_counters
         self._use_semaphore = self._ipc_events.has_semaphore
         self._peer_streams: Dict[int, torch.cuda.Stream] = {}
@@ -73,19 +224,11 @@ class DWDPWeightManagerPush:
                 if peer_rank != dwdp_rank:
                     self._peer_streams[peer_rank] = torch.cuda.Stream(device=device)
 
-        # No-spin egress order: my rotated Latin-square targets. Enumerating this list
-        # 1-based gives each target its global phase k, so peer (dwdp_rank+k)%dwdp_size
-        # is my phase-k write (the receiver admits writers in strictly increasing phase).
-        self._nospin_order: List[int] = [
-            (dwdp_rank + k) % dwdp_size for k in range(1, dwdp_size)
-        ]
-
-        # Pre-record consume events on current stream so first push doesn't stall.
-        current = torch.cuda.current_stream(device)
-        if self._use_nospin:
-            self._ipc_events.counter_prime_consume(current)
-        else:
-            self._ipc_events.pre_record_consume(current)
+        if not self._use_nospin:
+            # Pre-record consume events so the first push doesn't stall. The
+            # no-spin counters need no priming: they start at 0 and the first
+            # generations' WAR thresholds are <= 0 (skipped).
+            self._ipc_events.pre_record_consume(torch.cuda.current_stream(device))
 
         # xfer instrumentation (same as pull)
         self._xfer_bytes_by_layer: Dict[int, int] = {}
@@ -104,9 +247,31 @@ class DWDPWeightManagerPush:
         self._local_start = weight_buffer.local_start
         self._local_end = weight_buffer.local_end
 
+        # No-spin: precompute the raw copy plan and stand up the sender thread
+        # (started lazily in prefetch_first_layers, after DWDP setup finished).
+        self._sender_thread: Optional[NospinSenderThread] = None
+        if self._use_nospin:
+            self._recv_gen = 0
+            self._cons_gen = 0
+            self._push_plan, self._push_plan_bytes = self._build_push_plan()
+            self._sender_thread = NospinSenderThread(
+                counters=self._ipc_events.counters,
+                dwdp_rank=dwdp_rank,
+                dwdp_size=dwdp_size,
+                depth=weight_buffer.num_slots,
+                num_steps=len(self._moe_layer_indices),
+                enqueue_payload=self._enqueue_push_payload,
+                device_id=weight_buffer.device_id,
+            )
+
         logger.info(
             f"WeightManagerPush rank={dwdp_rank}/{dwdp_size}, "
             f"{len(moe_layer_indices)} MoE layers, weights={weight_names}"
+            + (
+                f", NO-SPIN sender thread (depth={weight_buffer.num_slots})"
+                if self._use_nospin
+                else ""
+            )
         )
 
     @property
@@ -127,12 +292,12 @@ class DWDPWeightManagerPush:
 
     def prefetch_layer(self, layer_idx: int) -> None:
         """Sender role: for each peer, WAR-wait then push my home shard into peer's buf."""
-        buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
-
         if self._use_nospin:
-            layer_bytes = self._prefetch_layer_nospin(layer_idx, buf_idx)
-            self._record_xfer(layer_idx, layer_bytes)
+            # Sending is fully demand-driven by NospinSenderThread; the compute
+            # thread never enqueues pushes.
             return
+
+        buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
 
         if self._use_semaphore:
             layer_bytes = self._prefetch_layer_semaphore(layer_idx, buf_idx)
@@ -159,40 +324,6 @@ class DWDPWeightManagerPush:
                 self._ipc_events.record_push(peer_rank, buf_idx, self._copy_stream)
 
             self._record_xfer(layer_idx, layer_bytes)
-
-    def _prefetch_layer_nospin(self, layer_idx: int, buf_idx: int) -> int:
-        """Strict no-spin path: one egress stream, fixed rotated Latin-square order.
-        Each phase-k write to peer p (1) WAR-waits peer's consume of my prior gen,
-        (2) parks on peer's done counter until the phase-(k-1) writer of this gen
-        landed (the receiver's "invitation"), (3) DMAs my shard, (4) bumps peer's done.
-        No lock, no device spin, no host round-trip: losers wait at queue level.
-
-        Correctness relies on the sender's push generation and the receiver's consume
-        generation staying in lockstep — guaranteed because every pushed layer is
-        consumed within the same forward pass (prefetch is only 2 layers ahead) and each
-        pass processes the same MoE-layer set. A partial/aborted pass that pushes without
-        a matching consume would desync the monotonic counters; the default (nospin OFF)
-        event path is edge-triggered and has no such assumption."""
-        layer_bytes = 0
-        with torch.cuda.stream(self._copy_stream):
-            for phase, peer_rank in enumerate(self._nospin_order, start=1):
-                # WAR: peer consumed my previous generation of this buf? Advances and
-                # returns the generation this push writes.
-                gen = self._ipc_events.counter_war_wait(
-                    peer_rank, buf_idx, self._copy_stream
-                )
-                # Invitation gate: peer's done shows the phase-(k-1) writer landed.
-                self._ipc_events.counter_admit_wait(
-                    peer_rank, buf_idx, phase, gen, self._copy_stream
-                )
-                layer_bytes += self._push_peer_weights(
-                    peer_rank, layer_idx, self._copy_stream
-                )
-                # RAW: bump peer's done counter after copies are enqueued.
-                self._ipc_events.counter_signal_done(
-                    peer_rank, buf_idx, self._copy_stream
-                )
-        return layer_bytes
 
     def _prefetch_layer_semaphore(self, layer_idx: int, buf_idx: int) -> int:
         """Semaphore path: each peer on its own stream; acquire the peer's receive
@@ -242,28 +373,112 @@ class DWDPWeightManagerPush:
                 peer_bytes += n * per_expert_bytes
         return peer_bytes
 
+    def _build_push_plan(
+        self,
+    ) -> Tuple[Dict[Tuple[int, int], List[Tuple[int, int, int]]], Dict[Tuple[int, int], int]]:
+        """Expand every (peer, layer) push into raw (src_ptr, dst_ptr, nbytes)
+        copies so the sender thread's hot path is pure cuMemcpyDtoDAsync — no
+        torch dispatch or allocator traffic off the main thread. Valid because
+        all tensors involved have setup-time-fixed addresses (composite VA)."""
+        plan: Dict[Tuple[int, int], List[Tuple[int, int, int]]] = {}
+        plan_bytes: Dict[Tuple[int, int], int] = {}
+        for peer_rank in range(self._dwdp_size):
+            if peer_rank == self._dwdp_rank:
+                continue
+            for layer_idx in self._moe_layer_indices:
+                entries: List[Tuple[int, int, int]] = []
+                total = 0
+                for name in self._weight_names:
+                    key = (peer_rank, layer_idx, name)
+                    if key not in self._dst_write_views:
+                        continue
+                    full_t = self._weight_buffer.get_full_tensor(layer_idx, name)
+                    home_shard = full_t[self._local_start : self._local_end]
+                    for dst_tensor, overlap_start, overlap_end in self._dst_write_views[
+                        key
+                    ]:
+                        s = overlap_start - self._local_start
+                        e = overlap_end - self._local_start
+                        src_view = home_shard[s:e]
+                        nbytes = src_view.numel() * src_view.element_size()
+                        dst_bytes = dst_tensor.numel() * dst_tensor.element_size()
+                        if nbytes != dst_bytes:
+                            raise RuntimeError(
+                                f"DWDP push plan size mismatch: peer={peer_rank} "
+                                f"layer={layer_idx} {name} src={nbytes} dst={dst_bytes}"
+                            )
+                        entries.append(
+                            (int(src_view.data_ptr()), int(dst_tensor.data_ptr()), nbytes)
+                        )
+                        total += nbytes
+                plan[(peer_rank, layer_idx)] = entries
+                plan_bytes[(peer_rank, layer_idx)] = total
+        return plan, plan_bytes
+
+    def _enqueue_push_payload(
+        self, peer_rank: int, gen: int, stream: torch.cuda.Stream
+    ) -> None:
+        """Sender-thread callback: enqueue generation `gen`'s copies to `peer_rank`
+        on the egress stream. Generation g carries MoE step (g-1) % num_steps."""
+        layer_idx = self._moe_layer_indices[
+            (gen - 1) % len(self._moe_layer_indices)
+        ]
+        sh = int(stream.cuda_stream)
+        for src_ptr, dst_ptr, nbytes in self._push_plan[(peer_rank, layer_idx)]:
+            _check(
+                cuda.cuMemcpyDtoDAsync(dst_ptr, src_ptr, nbytes, sh),
+                f"nospin push r{peer_rank} l{layer_idx}",
+            )
+        self._record_xfer(layer_idx, self._push_plan_bytes[(peer_rank, layer_idx)])
+
+    def _check_gen_layer(self, gen: int, layer_idx: int, what: str) -> None:
+        """The monotonic-counter protocol requires generation g <-> MoE step
+        (g-1) % num_steps to stay in lockstep (a partial/aborted pass would
+        silently corrupt weights). Fail fast instead."""
+        expected = self._moe_layer_indices[(gen - 1) % len(self._moe_layer_indices)]
+        if layer_idx != expected:
+            raise RuntimeError(
+                f"DWDP no-spin generation/layer desync in {what}: gen={gen} "
+                f"expects layer {expected}, got layer {layer_idx}. A forward "
+                f"pass was likely aborted mid-way; SGLANG_DWDP_PUSH_NOSPIN "
+                f"cannot recover from partial passes."
+            )
+
     def wait_prefetch(self, layer_idx: int) -> None:
         """Receiver role: RAW-wait all senders' pushes for my buffer."""
-        buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         device = torch.device("cuda", self._weight_buffer.device_id)
         compute_stream = torch.cuda.current_stream(device)
         if self._use_nospin:
-            # RAW gate on the monotonic done counter (all N-1 shards of this gen landed).
-            self._ipc_events.counter_wait_all_landed(buf_idx, compute_stream)
+            if self._sender_thread.failed:
+                raise RuntimeError(
+                    "DWDP no-spin sender thread died (see log); aborting instead "
+                    "of hanging on never-arriving pushes"
+                )
+            self._recv_gen += 1
+            self._check_gen_layer(self._recv_gen, layer_idx, "wait_prefetch")
+            # RAW gate: all N-1 per-sender done words reached this generation.
+            self._ipc_events.counters.wait_all_landed(self._recv_gen, compute_stream)
         else:
+            buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
             self._ipc_events.wait_all_push(buf_idx, compute_stream)
 
     def record_compute_and_prefetch_next(self, layer_idx: int) -> None:
-        buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         device = torch.device("cuda", self._weight_buffer.device_id)
         compute_stream = torch.cuda.current_stream(device)
 
         # Signal peers that my compute has consumed this buffer -> they may re-push
         if self._use_nospin:
-            # WAR release: publish consume=gen on the monotonic cons counter.
-            self._ipc_events.counter_publish_consume(buf_idx, compute_stream)
-        else:
-            self._ipc_events.record_consume(buf_idx, compute_stream)
+            self._cons_gen += 1
+            self._check_gen_layer(
+                self._cons_gen, layer_idx, "record_compute_and_prefetch_next"
+            )
+            # WAR release: publish consume=gen; the sender threads observe it via
+            # host snapshots and feed the freed ring slot on demand.
+            self._ipc_events.counters.publish_consume(self._cons_gen, compute_stream)
+            return
+
+        buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
+        self._ipc_events.record_consume(buf_idx, compute_stream)
 
         # Prefetch the layer 2 ahead (same ping-pong slot)
         next_layer = self.next_moe_layer(layer_idx)
@@ -273,6 +488,12 @@ class DWDPWeightManagerPush:
                 self.prefetch_layer(next_next)
 
     def prefetch_first_layers(self) -> None:
+        if self._use_nospin:
+            # Deferred thread start: DWDP setup (edge fill, small-param
+            # allgather) has finished by the time the model runner calls this.
+            # The thread immediately pre-fills each receiver's runway.
+            self._sender_thread.start()
+            return
         if len(self._moe_layer_indices) >= 1:
             self.prefetch_layer(self._moe_layer_indices[0])
         if len(self._moe_layer_indices) >= 2:
@@ -333,6 +554,10 @@ class DWDPWeightManagerPush:
 
     def release(self) -> None:
         self.log_transfer_stats(tag="final")
+        if self._sender_thread is not None:
+            # Must stop before releasing IPC resources the thread still uses.
+            self._sender_thread.stop()
+            self._sender_thread = None
         if self._ipc_events is not None:
             self._ipc_events.release()
             self._ipc_events = None
