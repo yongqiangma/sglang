@@ -961,6 +961,16 @@ class ServerArgs:
             "Must equal tp_size. Only supported with --disaggregation-mode null or prefill.",
         ),
     ] = 1
+    dwdp_transfer_mode: A[
+        str,
+        Arg(
+            help="DWDP weight transfer mode. "
+            "'pull': receiver reads peer shards (default, zero cross-rank sync). "
+            "'push': sender writes own shard to all peers (cross-rank WAR/RAW). "
+            "'ring': ring all-gather via store-and-forward push (highest ceiling, phase-sensitive).",
+            choices=("pull", "push", "ring"),
+        ),
+    ] = "pull"
     enable_prefill_cp: A[
         bool,
         "Enable context parallelism for the prefill phase. Select the layout with --cp-strategy.",
@@ -5627,6 +5637,7 @@ class ServerArgs:
 
         logger.info(
             f"DWDP enabled: dwdp_size={self.dwdp_size}, "
+            f"transfer_mode={self.dwdp_transfer_mode}, "
             f"auto-forced dp_size={self.dp_size}, moe_ep_size={self.moe_ep_size}, "
             f"moe_dense_tp_size=1, moe_a2a_backend=none, "
             f"dp_attention_local_control_broadcast=True, "

@@ -17,6 +17,9 @@ from sglang.srt.layers.moe.dwdp.layout import (
 from sglang.srt.layers.moe.dwdp.transport import DWDPTransport
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 from sglang.srt.layers.moe.dwdp.weight_manager import DWDPWeightManager
+from sglang.srt.layers.moe.dwdp.weight_manager_push import DWDPWeightManagerPush
+from sglang.srt.layers.moe.dwdp.weight_manager_ring import DWDPWeightManagerRing
+from sglang.srt.layers.moe.dwdp.ipc_events import IpcEventSet
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.runtime_context import get_parallel
 
@@ -37,8 +40,9 @@ class DwdpManager:
         self.dwdp_rank = get_parallel().tp_rank
         self.device_id = torch.cuda.current_device()
         self.layout: Optional[DwdpExpertLayout] = None
+        self._transfer_mode = server_args.dwdp_transfer_mode
 
-        self._weight_manager: Optional[DWDPWeightManager] = None
+        self._weight_manager = None
         self._moe_layer_indices: List[int] = []
 
     def setup(self, model: nn.Module) -> None:
@@ -84,6 +88,7 @@ class DwdpManager:
             local_params, self.layout.num_routed_experts
         )
 
+        mode = self._transfer_mode
         group = get_parallel().tp_group
         transport = DWDPTransport.create(
             layer_weight_specs=layer_weight_specs,
@@ -91,8 +96,10 @@ class DwdpManager:
             group=group,
             layout=self.layout,
             device_id=self.device_id,
+            transfer_mode=mode,
         )
 
+        shareable = mode != "pull"
         weight_buffer = WeightBuffer.create(
             layer_weight_specs=layer_weight_specs,
             handles=transport.handle_set,
@@ -100,20 +107,80 @@ class DwdpManager:
             local_end=self.layout.local_expert_end,
             dwdp_size=self.dwdp_size,
             device_id=self.device_id,
+            shareable=shareable,
         )
 
         self._fill_edge_bytes(weight_buffer, transport.peer_views)
 
-        self._weight_manager = DWDPWeightManager(
-            weight_buffer=weight_buffer,
-            peer_views=transport.peer_views,
-            peer_ranges=self.layout.peer_ranges,
-            moe_layer_indices=self._moe_layer_indices,
-            weight_names=list(_EXPERT_WEIGHT_NAMES),
-            dwdp_rank=self.dwdp_rank,
-            dwdp_size=self.dwdp_size,
-            transport=transport,
-        )
+        if mode == "pull":
+            self._weight_manager = DWDPWeightManager(
+                weight_buffer=weight_buffer,
+                peer_views=transport.peer_views,
+                peer_ranges=self.layout.peer_ranges,
+                moe_layer_indices=self._moe_layer_indices,
+                weight_names=list(_EXPERT_WEIGHT_NAMES),
+                dwdp_rank=self.dwdp_rank,
+                dwdp_size=self.dwdp_size,
+                transport=transport,
+            )
+        elif mode == "push":
+            transport.export_and_import_dst_buffers(
+                weight_buffer=weight_buffer,
+                layer_weight_specs=layer_weight_specs,
+                group=group,
+                layout=self.layout,
+                device_id=self.device_id,
+                mode="push",
+            )
+            ipc_events = IpcEventSet(
+                dwdp_rank=self.dwdp_rank,
+                dwdp_size=self.dwdp_size,
+                mode="push",
+                num_buffers=2,
+                group=group,
+            )
+            self._weight_manager = DWDPWeightManagerPush(
+                weight_buffer=weight_buffer,
+                peer_views=transport.peer_views,
+                dst_write_views=transport.dst_write_views,
+                ipc_events=ipc_events,
+                peer_ranges=self.layout.peer_ranges,
+                moe_layer_indices=self._moe_layer_indices,
+                weight_names=list(_EXPERT_WEIGHT_NAMES),
+                dwdp_rank=self.dwdp_rank,
+                dwdp_size=self.dwdp_size,
+                transport=transport,
+            )
+        elif mode == "ring":
+            transport.export_and_import_dst_buffers(
+                weight_buffer=weight_buffer,
+                layer_weight_specs=layer_weight_specs,
+                group=group,
+                layout=self.layout,
+                device_id=self.device_id,
+                mode="ring",
+            )
+            ipc_events = IpcEventSet(
+                dwdp_rank=self.dwdp_rank,
+                dwdp_size=self.dwdp_size,
+                mode="ring",
+                num_buffers=2,
+                group=group,
+            )
+            self._weight_manager = DWDPWeightManagerRing(
+                weight_buffer=weight_buffer,
+                peer_views=transport.peer_views,
+                ring_send_views=transport.ring_send_views,
+                ipc_events=ipc_events,
+                peer_ranges=self.layout.peer_ranges,
+                moe_layer_indices=self._moe_layer_indices,
+                weight_names=list(_EXPERT_WEIGHT_NAMES),
+                dwdp_rank=self.dwdp_rank,
+                dwdp_size=self.dwdp_size,
+                transport=transport,
+            )
+        else:
+            raise ValueError(f"Unknown dwdp_transfer_mode: {mode!r}")
 
         for li, experts in moe_layers:
             experts.bind_full_expert_weights(
@@ -124,7 +191,7 @@ class DwdpManager:
             )
         self._allgather_small_params(moe_layers, group)
 
-        logger.info("DWDP setup complete.")
+        logger.info(f"DWDP setup complete (mode={mode}).")
 
     def prefetch_first_layers(self) -> None:
         if self._weight_manager is not None:

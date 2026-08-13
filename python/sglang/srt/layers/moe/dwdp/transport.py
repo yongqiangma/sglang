@@ -106,6 +106,17 @@ class DWDPTransport:
         self._peer_views: Dict[Tuple[int, int, str], torch.Tensor] = {}
         self._imported_handles: List[int] = []
         self._peer_va_regions: List[Tuple[int, int]] = []
+        # Push/ring: writable views into peer buffers (peer's remote region pages)
+        # Push: key (target_peer, layer, name) -> list of (tensor, e_start, e_end)
+        #       tensor covers MY expert range in target_peer's buffer.
+        self._dst_write_views: Dict[Tuple[int, int, str], List[Tuple[torch.Tensor, int, int]]] = {}
+        # Ring: key (source_owner, layer, name) -> list of (tensor, e_start, e_end)
+        #       tensor covers source_owner's expert range in MY SUCCESSOR's buffer.
+        #       Populated only in ring mode.
+        self._ring_send_views: Dict[Tuple[int, int, str], List[Tuple[torch.Tensor, int, int]]] = {}
+        self._dst_imported_handles: List[int] = []
+        self._dst_va_regions: List[Tuple[int, int]] = []
+        self._transfer_mode: str = "pull"
 
     @classmethod
     def create(
@@ -115,8 +126,10 @@ class DWDPTransport:
         group: dist.ProcessGroup,
         layout: DwdpExpertLayout,
         device_id: int,
+        transfer_mode: str = "pull",
     ) -> DWDPTransport:
         transport = cls()
+        transport._transfer_mode = transfer_mode
         sorted_keys = sorted(local_params.keys())
 
         handles, sizes = _copy_local_weights_to_handles(
@@ -225,6 +238,33 @@ class DWDPTransport:
     def peer_views(self) -> Dict[Tuple[int, int, str], torch.Tensor]:
         return self._peer_views
 
+    @property
+    def dst_write_views(
+        self,
+    ) -> Dict[Tuple[int, int, str], List[Tuple[torch.Tensor, int, int]]]:
+        """Writable views into peers' composite buffers (push/ring modes).
+
+        Key: (target_peer_rank, layer_idx, weight_name)
+        Value: [(writable_tensor_slice, expert_start, expert_end), ...]
+        Same format as WeightBuffer.get_remote_slices() but pointing to the
+        TARGET peer's buffer (so we can push into it).
+        """
+        return self._dst_write_views
+
+    @property
+    def ring_send_views(
+        self,
+    ) -> Dict[Tuple[int, int, str], List[Tuple[torch.Tensor, int, int]]]:
+        """Writable views into successor's composite buffer (ring mode).
+
+        Key: (source_owner_rank, layer_idx, weight_name)
+        Value: [(writable_tensor_slice, expert_start, expert_end), ...]
+        The tensor slice covers source_owner's expert range WITHIN successor's
+        remote region. Used by ring forwarder: read from own buffer slot,
+        write into successor's buffer slot.
+        """
+        return self._ring_send_views
+
     def release(self) -> None:
         for va, size in self._peer_va_regions:
             unmap_va(va, size)
@@ -236,3 +276,240 @@ class DWDPTransport:
         self._imported_handles.clear()
 
         self._peer_views.clear()
+
+        # Release dst-buffer mapped regions (push/ring)
+        for va, size in self._dst_va_regions:
+            unmap_va(va, size)
+            free_va(va, size)
+        self._dst_va_regions.clear()
+
+        for h in self._dst_imported_handles:
+            release_handle(h)
+        self._dst_imported_handles.clear()
+
+        self._dst_write_views.clear()
+        self._ring_send_views.clear()
+
+    def export_and_import_dst_buffers(
+        self,
+        weight_buffer,
+        layer_weight_specs: LayerWeightSpecs,
+        group: dist.ProcessGroup,
+        layout: DwdpExpertLayout,
+        device_id: int,
+        mode: str = "push",
+    ) -> None:
+        """Exchange per-page pool handles so peers can WRITE into my composite buffer.
+
+        In shareable mode, the PagePool uses per-page fabric handles (one
+        cuMemCreate per page). Each rank exports its page handles + layout
+        metadata. Peers import them, map each page at a fresh VA, and construct
+        writable tensor views pointing into the target rank's remote-expert
+        regions.
+
+        mode="push": import EVERY peer's pages; build views covering only MY
+        expert range in each peer's buffer -> self._dst_write_views keyed by
+        (target_peer_rank, layer_idx, weight_name).
+
+        mode="ring": import ONLY the ring successor's pages; build views covering
+        EVERY owner's expert range present in the successor's remote region (I
+        store-and-forward all of them) -> self._ring_send_views keyed by
+        (source_owner_rank, layer_idx, weight_name).
+
+        Both dicts use the same slice format as WeightBuffer.get_remote_slices().
+        """
+        cpu_group = group.cpu_group
+        rank = layout.dwdp_rank
+        granularity = get_allocation_granularity(device_id)
+        page_pool = weight_buffer._page_pool
+
+        if page_pool is None or not page_pool.shareable:
+            raise RuntimeError(
+                "export_and_import_dst_buffers requires a shareable PagePool "
+                "(pass shareable=True to WeightBuffer.create)"
+            )
+
+        page_size = page_pool.page_size
+
+        # Export my per-page fabric handles for each slot. Batch ALL pages into a
+        # single export_shareable_handles call: it runs one all-reduce collective
+        # (all_ranks_ok) regardless of list length, so a single call keeps the
+        # collective count symmetric across ranks even when slot page counts
+        # differ (pre/post regions round up to a page independently per rank).
+        slot_page_counts = [page_pool.num_pages(slot) for slot in range(2)]
+        flat_handles = [
+            page_pool.page_handle(slot, pi)
+            for slot in range(2)
+            for pi in range(slot_page_counts[slot])
+        ]
+        flat_fb, _, use_fabric = export_shareable_handles(flat_handles, cpu_group, rank)
+        if not use_fabric:
+            # dst-buffer views are shared via all_gather_object of opaque handle
+            # bytes; POSIX fds are process-local ints and cannot round-trip that
+            # way (they need the SCM_RIGHTS socket dance). push/ring therefore
+            # require FABRIC. pull mode is unaffected (it never calls this).
+            raise RuntimeError(
+                "DWDP push/ring modes require FABRIC-shareable handles, but this "
+                "platform fell back to POSIX fd export. Use --dwdp-transfer-mode "
+                "pull, or enable fabric (IMEX channel) for push/ring."
+            )
+        my_page_handles_bytes = []
+        cursor = 0
+        for slot in range(2):
+            n = slot_page_counts[slot]
+            my_page_handles_bytes.append(list(flat_fb[cursor : cursor + n]))
+            cursor += n
+
+        # Export layout info: per (layer, name) -> byte offsets within the slot
+        # where each remote slice begins + shape/dtype metadata.
+        my_layout_info = {}
+        for layer_idx in weight_buffer.layer_indices:
+            buf_slot = weight_buffer.buffer_index_for_layer(layer_idx)
+            for name in weight_buffer.weight_names(layer_idx):
+                spec = layer_weight_specs[layer_idx][name]
+                pool_bytes = weight_buffer.get_remote_slice_pool_bytes(layer_idx, name)
+                remote_slices = weight_buffer.get_remote_slices(layer_idx, name)
+                slices_info = []
+                for (_, e_start, e_end), pb in zip(remote_slices, pool_bytes):
+                    slices_info.append((pb, e_start, e_end))
+                my_layout_info[(layer_idx, name)] = {
+                    "slot": buf_slot,
+                    "slices": slices_info,
+                    "shape_tail": tuple(spec.full_shape[1:]),
+                    "dtype": str(spec.dtype),
+                }
+
+        # All-gather
+        all_page_handles = [None] * layout.dwdp_size
+        dist.all_gather_object(all_page_handles, my_page_handles_bytes, group=cpu_group)
+
+        all_layout = [None] * layout.dwdp_size
+        dist.all_gather_object(all_layout, my_layout_info, group=cpu_group)
+
+        if mode == "ring":
+            succ = (rank + 1) % layout.dwdp_size
+            owner_ranges = [
+                (owner, layout.peer_ranges[owner])
+                for owner in range(layout.dwdp_size)
+            ]
+            self._import_peer_pages(
+                peer_rank=succ,
+                peer_page_handles=all_page_handles[succ],
+                peer_layout_info=all_layout[succ],
+                device_id=device_id,
+                granularity=granularity,
+                page_size=page_size,
+                owner_ranges=owner_ranges,
+                target=self._ring_send_views,
+                key_by_owner=True,
+            )
+            n_views = len(self._ring_send_views)
+            what = f"ring send views into succ={succ}"
+        else:
+            owner_ranges = [(rank, layout.peer_ranges[rank])]
+            for peer_rank in range(layout.dwdp_size):
+                if peer_rank == rank:
+                    continue
+                self._import_peer_pages(
+                    peer_rank=peer_rank,
+                    peer_page_handles=all_page_handles[peer_rank],
+                    peer_layout_info=all_layout[peer_rank],
+                    device_id=device_id,
+                    granularity=granularity,
+                    page_size=page_size,
+                    owner_ranges=owner_ranges,
+                    target=self._dst_write_views,
+                    key_by_owner=False,
+                )
+            n_views = len(self._dst_write_views)
+            what = "writable views into peers"
+
+        dist.barrier(group=group.device_group)
+        logger.info(
+            f"DWDP dst-buffer exchange ({mode}): rank={rank}/{layout.dwdp_size}, "
+            f"{n_views} {what}"
+        )
+
+    def _import_peer_pages(
+        self,
+        peer_rank: int,
+        peer_page_handles: List[List],
+        peer_layout_info: Dict,
+        device_id: int,
+        granularity: int,
+        page_size: int,
+        owner_ranges: List[Tuple[int, Tuple[int, int]]],
+        target: Dict[Tuple[int, int, str], List[Tuple[torch.Tensor, int, int]]],
+        key_by_owner: bool,
+    ) -> None:
+        """Import one peer's per-page fabric handles and build writable tensor views.
+
+        Each slot's pages are imported and mapped into a contiguous VA block.
+        Then, for each (layer, name), use the layout metadata to find where
+        target expert ranges fall and create writable tensor views.
+        """
+        # Import and map each slot's pages into contiguous VA
+        imported_slot_vas = []  # [(va_base, total_size), ...]
+        for slot in range(2):
+            page_handle_bytes_list = peer_page_handles[slot]
+            num_pages = len(page_handle_bytes_list)
+            if num_pages == 0:
+                imported_slot_vas.append((0, 0))
+                continue
+
+            total_size = num_pages * page_size
+            va = reserve_va(total_size, granularity)
+            self._dst_va_regions.append((va, total_size))
+
+            for pi, fb in enumerate(page_handle_bytes_list):
+                if fb is None:
+                    continue
+                peer_handle = import_peer_handle(
+                    fb, None, use_fabric=True, peer_rank=peer_rank
+                )
+                self._dst_imported_handles.append(int(peer_handle))
+                page_va = va + pi * page_size
+                map_handle(page_va, page_size, int(peer_handle), offset=0)
+
+            set_access(va, total_size, device_id)
+            imported_slot_vas.append((va, total_size))
+
+        # Build writable tensor views for each (layer, name)
+        for (layer_idx, name), info in peer_layout_info.items():
+            slot = info["slot"]
+            va_base, _ = imported_slot_vas[slot]
+            if va_base == 0:
+                continue
+
+            shape_tail = info["shape_tail"]
+            dtype_str = info["dtype"]
+            dtype = getattr(torch, dtype_str.replace("torch.", ""))
+
+            expert_bytes = 1
+            for d in shape_tail:
+                expert_bytes *= d
+            expert_bytes *= torch.tensor([], dtype=dtype).element_size()
+
+            for owner_rank, (own_start, own_end) in owner_ranges:
+                for pool_byte_offset, e_start, e_end in info["slices"]:
+                    overlap_start = max(own_start, e_start)
+                    overlap_end = min(own_end, e_end)
+                    if overlap_start >= overlap_end:
+                        continue
+
+                    intra_slice_offset = (overlap_start - e_start) * expert_bytes
+                    ptr = va_base + pool_byte_offset + intra_slice_offset
+                    num_experts = overlap_end - overlap_start
+
+                    writable_tensor = tensor_from_ptr(
+                        ptr=ptr,
+                        shape=(num_experts,) + shape_tail,
+                        dtype=dtype,
+                        device_id=device_id,
+                    )
+
+                    key_head = owner_rank if key_by_owner else peer_rank
+                    key = (key_head, layer_idx, name)
+                    target.setdefault(key, []).append(
+                        (writable_tensor, overlap_start, overlap_end)
+                    )

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import bisect
 import logging
+import time
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -13,6 +15,10 @@ from sglang.srt.layers.moe.dwdp.layout import PeerRanges, lookup_owner
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
 logger = logging.getLogger(__name__)
+
+# How often (seconds) to emit the running transfer-volume summary while
+# prefetching. Host-side wall-clock check only; does not touch the GPU.
+_XFER_LOG_INTERVAL_S = 20.0
 
 
 class DWDPWeightManager:
@@ -53,6 +59,19 @@ class DWDPWeightManager:
         for ev in self._consume_events:
             ev.record(current)
 
+        # ---- transfer-volume instrumentation (host-side, no GPU sync) --------
+        # Bytes are computed from tensor metadata on the CPU as each copy is
+        # *enqueued*, so this adds no synchronization to the copy hot path and
+        # does not perturb the dedicated _copy_stream. Numbers therefore reflect
+        # bytes SUBMITTED for NVLink P2P transfer, not bytes confirmed complete.
+        self._xfer_bytes_by_layer: Dict[int, int] = {}
+        self._xfer_bytes_total: int = 0
+        self._xfer_prefetch_count: int = 0
+        self._xfer_start_time: Optional[float] = None
+        self._xfer_start_iso: Optional[str] = None
+        self._xfer_last_log_time: float = 0.0
+        self._xfer_full_pass_logged: bool = False
+
         logger.debug(
             f"WeightManager rank={dwdp_rank}/{dwdp_size}, "
             f"{len(moe_layer_indices)} MoE layers, weights={weight_names}"
@@ -86,6 +105,7 @@ class DWDPWeightManager:
             self._prefetch_events[buf_idx].record(self._copy_stream)
 
     def _prefetch_layer_per_slice(self, layer_idx: int) -> None:
+        layer_bytes = 0
         for name in self._weight_names:
             remote_slices = self._weight_buffer.get_remote_slices(layer_idx, name)
             for dst_slice, expert_start, expert_end in remote_slices:
@@ -103,8 +123,48 @@ class DWDPWeightManager:
                     dst_slice[dst_offset : dst_offset + n].copy_(
                         src[local_offset : local_offset + n]
                     )
+                    # host-side byte accounting: n experts * per-expert bytes.
+                    # All operands are CPU tensor metadata (shape/dtype) — no
+                    # kernel launch, no .item(), no synchronize().
+                    per_expert_bytes = (
+                        src.numel() // src.shape[0] * src.element_size()
+                    )
+                    layer_bytes += n * per_expert_bytes
                     dst_offset += n
                     cursor = chunk_end
+
+        self._record_xfer(layer_idx, layer_bytes)
+
+    def _record_xfer(self, layer_idx: int, nbytes: int) -> None:
+        now = time.time()
+        if self._xfer_start_time is None:
+            self._xfer_start_time = now
+            self._xfer_start_iso = datetime.now().isoformat(timespec="seconds")
+            self._xfer_last_log_time = now
+            logger.info(
+                f"[DWDP-xfer] rank={self._dwdp_rank}/{self._dwdp_size} "
+                f"measurement start @ {self._xfer_start_iso}"
+            )
+
+        self._xfer_bytes_by_layer[layer_idx] = (
+            self._xfer_bytes_by_layer.get(layer_idx, 0) + nbytes
+        )
+        self._xfer_bytes_total += nbytes
+        self._xfer_prefetch_count += 1
+
+        # Emit a one-time per-layer breakdown as soon as every MoE layer has been
+        # prefetched once (i.e. one full model pass), so we capture the per-layer
+        # transfer volume of a single forward before values accumulate further.
+        if not self._xfer_full_pass_logged and len(
+            self._xfer_bytes_by_layer
+        ) == len(self._moe_layer_indices):
+            self._xfer_full_pass_logged = True
+            self.log_transfer_stats(tag="first-full-pass")
+            self._log_per_layer_breakdown()
+
+        if now - self._xfer_last_log_time >= _XFER_LOG_INTERVAL_S:
+            self._xfer_last_log_time = now
+            self.log_transfer_stats(tag="periodic")
 
     def wait_prefetch(self, layer_idx: int) -> None:
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
@@ -132,7 +192,54 @@ class DWDPWeightManager:
         if len(self._moe_layer_indices) >= 2:
             self.prefetch_layer(self._moe_layer_indices[1])
 
+    def log_transfer_stats(self, tag: str = "summary") -> None:
+        if self._xfer_start_time is None:
+            logger.info(
+                f"[DWDP-xfer:{tag}] rank={self._dwdp_rank}/{self._dwdp_size} "
+                f"no prefetch transfers recorded yet"
+            )
+            return
+
+        elapsed = max(time.time() - self._xfer_start_time, 1e-9)
+        total_gb = self._xfer_bytes_total / 1e9
+        # NOTE: this is a HOST-SIDE AVERAGE enqueue rate = bytes submitted /
+        # wall-clock since first prefetch. It is NOT the NVLink hardware
+        # bandwidth: the denominator includes compute-overlap and double-buffer
+        # WAR stalls, and copies are async. Use nsys/dcgmi for true BW.
+        host_avg_gbps = total_gb / elapsed
+        n_layers = len(self._xfer_bytes_by_layer)
+        per_call_mb = (
+            (self._xfer_bytes_total / self._xfer_prefetch_count) / 1e6
+            if self._xfer_prefetch_count
+            else 0.0
+        )
+
+        logger.info(
+            f"[DWDP-xfer:{tag}] rank={self._dwdp_rank}/{self._dwdp_size} "
+            f"start={self._xfer_start_iso} elapsed={elapsed:.2f}s "
+            f"prefetch_calls={self._xfer_prefetch_count} "
+            f"layers_touched={n_layers} "
+            f"total={total_gb:.3f}GB "
+            f"per_prefetch_call={per_call_mb:.1f}MB "
+            f"host_avg_submit_rate={host_avg_gbps:.2f}GB/s(not_NVLink_BW)"
+        )
+
+    def _log_per_layer_breakdown(self) -> None:
+        if not self._xfer_bytes_by_layer:
+            return
+        parts = [
+            f"L{li}={nb / 1e6:.1f}MB"
+            for li, nb in sorted(self._xfer_bytes_by_layer.items())
+        ]
+        logger.info(
+            f"[DWDP-xfer:per-layer] rank={self._dwdp_rank}/{self._dwdp_size} "
+            + " ".join(parts)
+        )
+
     def release(self) -> None:
+        # emit the final transfer-volume summary before tearing down
+        self.log_transfer_stats(tag="final")
+        self._log_per_layer_breakdown()
         if self._weight_buffer is not None:
             self._weight_buffer.release()
             self._weight_buffer = None

@@ -53,6 +53,10 @@ class WeightBuffer:
         self._remote_slices: Dict[
             int, Dict[str, List[Tuple[torch.Tensor, int, int]]]
         ] = {}
+        # push/ring: pool byte offset (within a ping-pong slot) for each remote slice,
+        # aligned index-for-index with _remote_slices. Lets a peer locate where its
+        # shard should be written inside THIS rank's composite buffer.
+        self._remote_slice_pool_bytes: Dict[int, Dict[str, List[int]]] = {}
         self._mappings: Dict[int, List[Tuple[int, int]]] = {}
         self._va_regions: Dict[int, List[Tuple[int, int]]] = {}
         self._released = False
@@ -66,6 +70,7 @@ class WeightBuffer:
         local_end: int,
         dwdp_size: int,
         device_id: int,
+        shareable: bool = False,
     ) -> WeightBuffer:
         buf = cls(
             layer_weight_specs, handles, local_start, local_end, dwdp_size, device_id
@@ -86,7 +91,7 @@ class WeightBuffer:
         assignments = {li: buf.buffer_index_for_layer(li) for li in layer_weight_specs}
         slot_sizes = compute_slot_sizes(buf._layouts, assignments)
         buf._page_pool = PagePool.create(
-            slot_sizes, device_id, page_size=buf._pool_page_size
+            slot_sizes, device_id, page_size=buf._pool_page_size, shareable=shareable
         )
 
         for li in buf._moe_layer_indices:
@@ -105,6 +110,7 @@ class WeightBuffer:
 
         self._tensors[layer_idx] = {}
         self._remote_slices[layer_idx] = {}
+        self._remote_slice_pool_bytes[layer_idx] = {}
         self._mappings[layer_idx] = []
         self._va_regions[layer_idx] = []
 
@@ -118,6 +124,7 @@ class WeightBuffer:
             self._va_regions[layer_idx].append((va_base, layout.total_size))
             all_maps = self._mappings[layer_idx]
 
+            pre_page_offset = page_pool_offset
             if layout.pre_size > 0:
                 pre_maps = self._page_pool.map_pages(
                     slot=buf_slot,
@@ -132,6 +139,7 @@ class WeightBuffer:
             map_handle(mnnvl_va, layout.mnnvl_size, handle, offset=0)
             all_maps.append((mnnvl_va, layout.mnnvl_size))
 
+            post_page_offset = page_pool_offset
             if layout.post_size > 0:
                 post_va = mnnvl_va + layout.mnnvl_size
                 post_maps = self._page_pool.map_pages(
@@ -155,14 +163,36 @@ class WeightBuffer:
 
             self._tensors[layer_idx][name] = full_tensor
 
+            page_size = self._pool_page_size
             slices = []
+            pool_bytes = []
             if self._local_start > 0:
                 slices.append((full_tensor[: self._local_start], 0, self._local_start))
+                # experts [0, local_start) live in the pre region at VA offset
+                # pre_padding; that maps to pool byte pre_page_offset*page_size +
+                # pre_padding. Requires leading_edge == 0 (no expert straddles the
+                # pre/mnnvl boundary), which holds when expert_bytes is a multiple
+                # of the allocation granularity.
+                if layout.leading_edge != 0:
+                    raise RuntimeError(
+                        f"DWDP push/ring requires page-aligned experts: layer "
+                        f"{layer_idx} {name} has leading_edge={layout.leading_edge}"
+                    )
+                pool_bytes.append(pre_page_offset * page_size + layout.pre_padding)
             if self._local_end < spec.num_experts:
                 slices.append(
                     (full_tensor[self._local_end :], self._local_end, spec.num_experts)
                 )
+                # experts [local_end, num_experts) start exactly at the post region
+                # base when trailing_edge == 0.
+                if layout.trailing_edge != 0:
+                    raise RuntimeError(
+                        f"DWDP push/ring requires page-aligned experts: layer "
+                        f"{layer_idx} {name} has trailing_edge={layout.trailing_edge}"
+                    )
+                pool_bytes.append(post_page_offset * page_size)
             self._remote_slices[layer_idx][name] = slices
+            self._remote_slice_pool_bytes[layer_idx][name] = pool_bytes
 
     def get_full_tensor(self, layer_idx: int, name: str) -> torch.Tensor:
         return self._tensors[layer_idx][name]
@@ -171,6 +201,19 @@ class WeightBuffer:
         self, layer_idx: int, name: str
     ) -> List[Tuple[torch.Tensor, int, int]]:
         return self._remote_slices[layer_idx][name]
+
+    def get_remote_slice_pool_bytes(self, layer_idx: int, name: str) -> List[int]:
+        """Pool byte offsets for each remote slice (push/ring modes).
+
+        Aligned index-for-index with get_remote_slices() — the i-th slice in that
+        list starts at self.get_remote_slice_pool_bytes(...)[i] bytes into the
+        ping-pong slot for this layer.
+        """
+        return self._remote_slice_pool_bytes[layer_idx][name]
+
+    def slot_bytes(self, layer_idx: int) -> int:
+        """Page-aligned size of the ping-pong slot for this layer."""
+        return self._page_pool.slot_bytes(self.buffer_index_for_layer(layer_idx))
 
     def get_edge_info(self, layer_idx: int, name: str) -> EdgeInfo:
         return self._layouts[layer_idx][name].get_edge_info()
