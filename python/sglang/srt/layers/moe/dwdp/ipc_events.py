@@ -60,24 +60,27 @@ def push_nospin_debug_enabled() -> bool:
 def push_nospin_enabled() -> bool:
     """Strict no-spin push scheduling (SGLANG_DWDP_PUSH_NOSPIN=1).
 
-    Receiver-clocked, demand-driven sending. A dedicated host sender thread polls
-    host snapshots of each receiver's monotonic counters (cons = consumed
-    generation; done[sender] = landed generation per sender) and only ENQUEUES a
-    push once both gates already pass on the host:
+    Device-gated pre-enqueued sending (NospinLanes): the main thread enqueues
+    each generation's push up to `runway` generations ahead onto a dedicated
+    per-peer lane stream, guarded by device-side waits on the receiver's
+    monotonic counters (cons = consumed generation; done[sender] = landed
+    generation per sender):
+      * admit gate: the rotated Latin-square phase order admits me
+        (in-degree <= 1 per receiver, conflict-free permutation rounds);
       * WAR gate: the receiver freed the ring slot this generation reuses
-        (cons >= gen - war_gap, exact multi-slot wrap distances);
-      * admit gate: the rotated Latin-square phase order admits me (in-degree<=1,
-        conflict-free permutation rounds; out-degree<=1 via one egress stream).
-    The egress stream therefore never parks on a receiver that stopped consuming
-    (tail of a pass, uneven batch counts) — the earlier inline variant queued
-    cuStreamWaitValue gates on the egress stream itself and deadlocked there.
+        (cons >= gen - war_gap, exact multi-slot wrap distances).
+    Once enqueued, the ranks' lanes resolve each other entirely on the device —
+    no host thread on the cross-rank critical path (a host sender thread
+    deadlocked under the CUDA driver-lock convoy of concurrent JIT loads), and
+    a receiver that stopped consuming parks only its own lane (the earlier
+    single-egress inline variant deadlocked at tail-of-pass).
 
     Requires depth = SGLANG_DWDP_PUSH_RUNWAY + 1 receive slots (see push_runway).
-    Measured on idle 4xGB200 (256MiB shard, sender-thread prototype): 2.99x push
-    NVLink BW with 5ms compute / 2.95x at 0-compute (runway=2) vs single-stream
-    spin 2.13x/2.26x. Takes precedence over SGLANG_DWDP_PUSH_SEMAPHORE when both
+    Measured on idle 4xGB200 (256MiB shard, prototype): 2.99x push NVLink BW
+    with 5ms compute / 2.95x at 0-compute (runway=2) vs single-stream spin
+    2.13x/2.26x. Takes precedence over SGLANG_DWDP_PUSH_SEMAPHORE when both
     are set. Off = the original event path, bitwise-unchanged. See
-    logs/nsys_capture/p2p_push_sender_thread.py.
+    weight_manager_push.NospinLanes.
     """
     return os.environ.get("SGLANG_DWDP_PUSH_NOSPIN", "0").lower() in (
         "1",
@@ -317,7 +320,7 @@ _COUNTER_STRIDE_WORDS = 16  # 64 B between control words (defeats false sharing)
 
 
 class PushCounterSet:
-    """Monotonic per-sender counters driving the no-spin push sender thread.
+    """Monotonic per-sender counters driving the no-spin push lanes.
 
     Each rank OWNS one control block of int32 words in device memory (exchanged
     via IPC mem handles), one word per 64 B stride:
@@ -335,9 +338,9 @@ class PushCounterSet:
 
     Roles:
       * receiver (main thread, compute stream): wait_all_landed, publish_consume
-      * sender (NospinSenderThread, host poll + egress stream): snapshot,
-        war_guard (device backstop), signal_done
-    See push_nospin_enabled() and weight_manager_push.NospinSenderThread.
+      * sender (per-peer lane streams, device-gated): wait_peer_done (admit),
+        war_guard (WAR), signal_done
+    See push_nospin_enabled() and weight_manager_push.NospinLanes.
     """
 
     def __init__(
@@ -363,7 +366,7 @@ class PushCounterSet:
         self._block_bytes = self._ctrl.numel() * 4
 
         # Pinned staging buffer + aux stream for host-side snapshots of PEER
-        # blocks (the sender thread polls these; a few hundred bytes DtoH).
+        # blocks (debug/postmortem probe only; a few hundred bytes DtoH).
         self._snap = torch.zeros(
             self._num_words * _COUNTER_STRIDE_WORDS,
             dtype=torch.int32,
@@ -439,13 +442,13 @@ class PushCounterSet:
             f"publish_consume g{gen}",
         )
 
-    # --- sender role (NospinSenderThread: host poll + egress stream) ---
+    # --- sender role (per-peer lane streams, device-gated) ---
 
     def snapshot(self, peer_rank: int) -> Tuple[int, List[int]]:
         """Host-side poll of `peer_rank`'s control block: returns (cons, done)
-        with done indexed by sender rank. Staleness is safe — the counters are
-        monotonic, so a stale value can only DEFER a send, never admit a wrong
-        one. Called only from the single sender thread (shared staging buffer)."""
+        with done indexed by sender rank. Not on any hot path anymore (the lanes
+        gate on the device); kept as a debug/postmortem probe. Single caller at
+        a time only (shared staging buffer)."""
         _check(
             cuda.cuMemcpyDtoHAsync(
                 self._snap_ptr,
@@ -469,10 +472,9 @@ class PushCounterSet:
     def war_guard(
         self, peer_rank: int, threshold: int, stream: torch.cuda.Stream
     ) -> None:
-        """Device-level WAR backstop: block `stream` until peer cons >= threshold.
-        The sender thread only enqueues after the same gate passed on a host
-        snapshot, so this wait is normally already satisfied — it makes the
-        payload DMA provably ordered behind the consume even if the host raced."""
+        """Device-level WAR gate: block `stream` until peer cons >= threshold.
+        Enqueued ahead of the payload copies on a per-peer lane stream; the
+        DMA is ordered behind the receiver's consume entirely on the device."""
         if threshold <= 0:
             return
         _check(
@@ -483,6 +485,24 @@ class PushCounterSet:
                 _WAIT_GEQ,
             ),
             f"war_guard r{peer_rank} t{threshold}",
+        )
+
+    def wait_peer_done(
+        self, peer_rank: int, sender_rank: int, value: int, stream: torch.cuda.Stream
+    ) -> None:
+        """Device-level admit gate: block `stream` until `sender_rank`'s done
+        word AT `peer_rank` reaches `value` (rotated Latin-square ordering of
+        the senders feeding one receiver, resolved on the device)."""
+        if value <= 0:
+            return
+        _check(
+            cuda.cuStreamWaitValue32(
+                int(stream.cuda_stream),
+                self._peer_ctrl[peer_rank] + self._done_offset(sender_rank),
+                value,
+                _WAIT_GEQ,
+            ),
+            f"wait_peer_done r{peer_rank} s{sender_rank} v{value}",
         )
 
     def signal_done(
@@ -592,7 +612,7 @@ class IpcEventSet:
             )
             logger.info(
                 f"IpcEventSet rank={dwdp_rank}: NO-SPIN push counters ENABLED "
-                f"(per-sender monotonic words, sender-thread driven, "
+                f"(per-sender monotonic words, device-gated lanes, "
                 f"{num_buffers} ring slots)"
             )
         elif mode == "push" and push_semaphore_enabled():
@@ -714,8 +734,8 @@ class IpcEventSet:
     @property
     def counters(self) -> "PushCounterSet":
         """The PushCounterSet backing the no-spin path. Callers gate on
-        has_counters; the sender thread and the receiver hooks drive it
-        directly (see weight_manager_push)."""
+        has_counters; the lanes and the receiver hooks drive it directly
+        (see weight_manager_push)."""
         return self._counters
 
     def acquire_peer_lock(

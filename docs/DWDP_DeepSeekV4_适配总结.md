@@ -272,7 +272,8 @@ decoding (MTP/draft workers)"`——**DWDP 下 NextN 是 dead path**，永远不
 | 5.1 | `models/deepseek_v4.py` | B 模型侧 | DWDP 跳过 DP-attn gather/scatter | **是** |
 | 4a | `models/deepseek_v2.py` | B 模型侧 | DWDP 共享专家用 TP1 | **是** |
 | 6 | `models/deepseek_v4_nextn.py` | B 模型侧 | NextN gather（DWDP 下 dead path，未改） | 否（dead path） |
-| 7 | `layers/moe/dwdp/`（6 文件） | A 框架性能 | push 无自旋重设计：发送线程 + 单调计数 + runway 环（见 §7） | **是**（本仓新增） |
+| 7 | `layers/moe/dwdp/`（6 文件） | A 框架性能 | push 无自旋重设计：发送线程 + 单调计数 + runway 环（见 §7；发送线程已被 FIX 8 取代） | **是**（本仓新增） |
+| 8 | `layers/moe/dwdp/` + `managers/scheduler_components/dp_attn.py` | A 框架级 | push 无自旋真实服务器死锁：设备门控 lanes + DP lockstep（见 §8） | **是**（本仓新增） |
 
 本轮在 base main 上的实际代码改动 = **3 个 commit**（5.2 / 5.1 / 4a），顺序即上面
 的暴露顺序：起服崩（5.2）→ 首个请求崩（5.1）→ 数值残缺（4a）。每个都单独
@@ -373,3 +374,98 @@ host 侧判定成立后才提交工作。
   （varC 的死锁场景）PASS 不挂。
 - 服务级验证（`run_verify.sh` smoke NOSPIN=0/1、Phase-5 golden diff）与性能
   A/B 需 4 卡空闲，待卡后执行。
+
+---
+
+## 8. FIX 8 — push 无自旋真实服务器死锁：设备门控 lanes + DP lockstep
+
+类别：**A（框架级，模型无关）**；`SGLANG_DWDP_PUSH_NOSPIN=1` 门控（默认关，
+关闭时含调度器在内所有路径不变）。FIX 7 的发送线程设计在集成测试全 PASS 后，
+真实 tp4 服务器上仍必挂——本条是把它修到真实服务器存活的**三层根因**与修复。
+计数协议 / runway 环 / `_check_gen_layer` 沿用 FIX 7，发送线程被 `NospinLanes`
+取代。
+
+**现象.** 真实服务器（tp4 + dwdp4 push + NOSPIN=1 RUNWAY=2 + cp16384）2/2 必挂：
+一次在 startup warmup，一次在 NUM=64 负载 ~8 条请求后；scheduler watchdog 300s
+超时，进程 -3 退出。修完根因 1 后，burst 压测（4/16/32/64 并发 ×5 轮）仍 2/3
+在 **负载收尾**（conc=64 第 4-5 轮、部分 rank 先跑完）挂死；修完根因 2 后，空闲
+rank 的 IDLE pass 在 dsv4 JIT kernel 上崩溃（根因 3）。
+
+**根因 1（host 发送线程在跨 rank 关键路径上）.** 真实服务器里两件集成测试没有的
+事同时发生：scheduler run-ahead 把 parked compute stream 的 launch queue 填满、
+triton/DeepGEMM JIT 加载走的驱动路径会**序列化全进程的 CUDA 提交**（driver-lock
+convoy）。发送线程的 `snapshot()`（辅助流 DtoH + `cuStreamSynchronize`）与拷贝
+提交随之冻结；而解开对端 compute stream 恰恰需要**本进程这个 host 线程**提交新
+push → 跨进程 host 依赖环，全体 watchdog 超时。教训与 varC 对偶：varC 证明
+"未来才成立的条件不能入队"，这里证明 **"host 线程不能站在跨 rank 关键路径上"**。
+
+**修复 1（`NospinLanes`，`weight_manager_push.py` + `ipc_events.py`）.** 发送改
+为 per-peer lane 流 + 全设备门控，主线程钩子提前 runway 代预入队：
+
+- admit 门（设备）：`wait_peer_done`——旋转拉丁方序（sender q 在 receiver p 的
+  相位 `(p-q)%N`，小相位需 done ≥ gen，大相位 ≥ gen−1），同一 receiver 入度 ≤ 1；
+- WAR 门（设备）：`war_guard`（receiver 的 `cons` 计数已释放 ring 槽，阈值
+  `gen − gaps[(gen−1) % L]`）；
+- payload：`_build_push_plan` 预展开的裸指针 `cuMemcpyDtoDAsync`，lane 流上零
+  torch 分发；随后 `signal_done`（DEFAULT flag，先 fence payload 再写计数）。
+
+与 varC 的本质区别：varC 的悬空等待依赖"receiver 的未来 consume"这一**可能永不
+发生**的事件；lanes 的等待只依赖"其它 rank 已入队的同代 push + receiver 照常每代
+消费"——在**所有 rank 每代都 tick 的前提下**（见根因 2）构造性可解。host 线程
+消失后，即使 convoy 冻结所有 host，已入队的 lanes 也在设备上自解；per-peer 流
+同时消除单 egress 的队头阻塞。`snapshot()` 降级为 debug 探针。
+
+**根因 2（DP rank 时钟失步——协议前提被调度器破坏）.** `_handle_dwdp` 强制
+`SGLANG_SCHEDULER_SKIP_ALL_GATHER=True`，且 `dp_attn.py` 在该模式下
+`need_idle_batch = not dwdp and ...` ≡ False——**DWDP 的空闲 rank 从不跑 IDLE
+forward**（"ranks run independently"）。这对 NOSPIN=0 无害：CUDA event 是
+**电平触发**，空闲 rank 的旧 consume event 恒满足，sender 随时可推。但单调计数是
+**边沿触发**——每个 rank 必须每代 tick（`publish_consume` 供他人 WAR 门、
+`advance` 喂 lane 供他人 RAW/admit 门）。负载不均（burst 收尾、warmup 小批次）
+时空闲 rank 的时钟停在 pass 边界，忙碌 rank 的设备一个 runway 后停驻在
+RAW(gen)，launch queue 填满 → 其 host 卡死在 kernel 入队 → 永远到不了下一个
+调度同步点 → 全局死锁。取证签名（两次独立复现完全一致）：挂死瞬间空闲 rank 的
+`cons_gen` 恰为 43 的整数倍（8299=43×193、2752=43×64，pass 边界，host 在事件
+循环里），忙碌 rank 钩子领先 22-23 层（host 卡在 `einsum` 入队），设备停驻在
+RAW(空闲 cons + runway + 1)。
+
+**修复 2（`dp_attn.py`）.** DWDP+nospin 下的最小 lockstep：idle-batch 判定处加
+1-int `all_reduce(MAX(num_tokens))`（复用函数内已选好的 group——overlap 调度下
+为 gloo cpu_group），任一 rank 有 token 则空闲 rank 领标准 IDLE batch 跑
+0-token forward，钩子每层照常 tick。全局 DP buffer 保持不填充（模型侧 DWDP
+路径用 `dwdp_size` 判定，不受影响）；全局无请求时无 IDLE pass，不空烧；
+NOSPIN=0 与非 DWDP 逐字不变。
+
+**根因 3（0-token IDLE pass 崩在 dsv4 JIT kernel）.** IDLE forward 沿
+`forward_normal`（0 token 走 `empty_topk_output`）进入 `run_moe_core` →
+`silu_and_mul_clamp`，`silu_and_mul_masked_post_quant.cuh:361` 对 0 行输入报
+`CUDA error: invalid argument`（0 尺寸 grid 不可发射）。
+
+**修复 3（`fused_moe_triton/layer.py::forward_impl`）.** `_dwdp_bound` 且
+`hidden_states.shape[0] == 0` 时：`wait_prefetch` → 直接
+`record_compute_and_prefetch_next` → 返回原 (0,d) 张量——tick 时钟、跳过专家
+核心（0 行本无事可算）。非 DWDP 路径不变。
+
+**定位手段.**
+- `SGLANG_DWDP_PUSH_NOSPIN_DEBUG=1`：钩子/lane 入队处的协议踪迹；挂死时各 rank
+  最后事件直接给出"谁停在哪一代"（pass 边界 vs 领先 23 层），是根因 2 的决定性
+  证据；
+- debug 门控 `faulthandler.register(SIGUSR1)`（`dwdp_manager.py`）：py-spy 被
+  yama `ptrace_scope=1` 挡住，改用进程内 faulthandler 抓全线程 Python 栈。挂死
+  时忙碌 rank 卡 `torch.einsum`（launch queue 满）、其余 rank 在事件循环 / 
+  mlp-sync——排除 driver convoy（那会是所有 host 冻在 CUDA 调用里）、坐实调度
+  失步；
+- `nospin_hang_catcher.sh`（仓库根）：循环起服 + 4/16/32/64 并发 ×5 轮 burst，
+  stall >60s 或客户端异常退出即 SIGUSR1 抓栈留现场。注意两处检测陷阱：监控窗
+  必须覆盖 burst 全程（初版 150s 在 conc=64 前就到期，把晚期挂死误判"存活"）、
+  客户端崩溃（请求超时）≠ 存活。
+
+**验证.**
+- `test_push_nospin_integration.py`（4 进程 × 4 卡，驱动生产 `PushCounterSet` +
+  `NospinLanes`）：sym（40 代逐 stamp 校验）/ asym（rank1-3 host 入队后全阻塞，
+  rank0 独自跑完——根因 1 的场景在设备上自解）/ bw（每 rank ingest
+  ~498 GB/s）全 PASS；
+- 真实服务器 catcher：修复前（发送线程版）2/2 必挂（warmup / 负载早期）；仅修复
+  1 后 2/3 在 burst 收尾挂（根因 2 暴露）；修复 1+2 后空闲 rank IDLE pass 崩溃
+  （根因 3 暴露）；修复 1+2+3 后 **3/3 完整存活**（每次 20/20 轮 burst，含
+  warmup 与收尾；`logs/nospin_hang_115947` attempt2/3、`logs/nospin_hang_122231`）。

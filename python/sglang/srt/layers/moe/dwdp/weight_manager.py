@@ -11,6 +11,10 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.layers.moe.dwdp.checksum_probe import (
+    probe_enabled,
+    probe_layer_checksums,
+)
 from sglang.srt.layers.moe.dwdp.layout import PeerRanges, lookup_owner
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
@@ -171,6 +175,17 @@ class DWDPWeightManager:
         device = torch.device("cuda", self._weight_buffer.device_id)
         compute_stream = torch.cuda.current_stream(device)
         compute_stream.wait_event(self._prefetch_events[buf_idx])
+
+        if probe_enabled():
+            self._cksum_gate = getattr(self, "_cksum_gate", 0) + 1
+            probe_layer_checksums(
+                self._weight_buffer,
+                self._peer_ranges,
+                self._weight_names,
+                self._dwdp_rank,
+                self._cksum_gate,
+                layer_idx,
+            )
 
     def record_compute_and_prefetch_next(self, layer_idx: int) -> None:
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)

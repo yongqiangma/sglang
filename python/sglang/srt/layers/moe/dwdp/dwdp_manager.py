@@ -21,6 +21,7 @@ from sglang.srt.layers.moe.dwdp.weight_manager_push import DWDPWeightManagerPush
 from sglang.srt.layers.moe.dwdp.weight_manager_ring import DWDPWeightManagerRing
 from sglang.srt.layers.moe.dwdp.ipc_events import (
     IpcEventSet,
+    push_nospin_debug_enabled,
     push_nospin_enabled,
     push_runway,
 )
@@ -40,6 +41,13 @@ _EXPERT_WEIGHT_NAMES = (
 
 class DwdpManager:
     def __init__(self, server_args: ServerArgs):
+        if push_nospin_debug_enabled():
+            # Debug-only: SIGUSR1 dumps every thread's Python stack without
+            # killing the process (py-spy needs ptrace, unavailable here).
+            import faulthandler
+            import signal
+
+            faulthandler.register(signal.SIGUSR1, all_threads=True, chain=True)
         self.dwdp_size = server_args.dwdp_size
         self.dwdp_rank = get_parallel().tp_rank
         self.device_id = torch.cuda.current_device()

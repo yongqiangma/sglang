@@ -1,8 +1,10 @@
 """Integration test for the DWDP no-spin push path (nslots=1 + runway).
 
-Drives the PRODUCTION `PushCounterSet` and `NospinSenderThread`
+Drives the PRODUCTION `PushCounterSet` and `NospinLanes`
 (sglang.srt.layers.moe.dwdp) through a multi-generation pipeline across
-4 GPUs / 4 processes:
+4 GPUs / 4 processes. Pushes are pre-enqueued from the main thread onto
+per-peer lane streams (hook model: prime runway, then advance(g + runway)
+after each consume) and are gated entirely on the device:
 
   * symmetric correctness (default): every rank is both receiver and
     sender. Each sender stamps its disjoint block in the receiver's ring
@@ -10,10 +12,13 @@ Drives the PRODUCTION `PushCounterSet` and `NospinSenderThread`
     every generation BEFORE publishing consumption. Covers ring reuse,
     WAR across the runway, and the pass-wrap gap (fake L=5, depth=3 gives
     WAR gaps [2, 2, 5, 3, 3]).
-  * asymmetric no-hang (--asym): rank0 consumes --gens generations while
-    the other ranks stop consuming after --gens-small. This reproduces the
-    light-tail scenario that deadlocked the receiver-clocked (inline varC)
-    variant. PASS iff rank0 completes within the timeout.
+  * asymmetric no-hang (--asym): ranks 1..3 stop consuming after
+    --gens-small, pre-enqueue the rest of their pushes, then BLOCK their
+    host thread at a barrier; rank0 keeps consuming --gens generations.
+    PASS iff rank0 completes: proves the enqueued lanes self-resolve on
+    the device with every other host thread blocked (the failure mode of
+    the host sender-thread design), and that a stalled receiver parks only
+    its own lane (the failure mode of the single-egress inline variant).
   * bandwidth (--bw): skips per-gen validation and reports per-rank ingest
     GB/s (only meaningful on an idle machine).
 
@@ -72,7 +77,7 @@ def _worker(rank, args, port):
         unmap_va,
     )
     from sglang.srt.layers.moe.dwdp.weight_manager_push import (
-        NospinSenderThread,
+        NospinLanes,
         _compute_war_gaps,
     )
 
@@ -134,8 +139,13 @@ def _worker(rank, args, port):
     )
 
     # --- sender payload: stamp my block in the peer's ring slot ---
-    src = torch.empty(B // 4, dtype=torch.int32, device=f"cuda:{rank}")
-    src_ptr = src.data_ptr()
+    # One src buffer PER PEER: lanes run concurrently, a shared buffer would
+    # race between one lane's memset and another lane's copy.
+    srcs = {
+        p: torch.empty(B // 4, dtype=torch.int32, device=f"cuda:{rank}")
+        for p in range(N)
+        if p != rank
+    }
 
     def sender_idx(sender: int, receiver: int) -> int:
         return sender - (1 if sender > receiver else 0)
@@ -147,6 +157,7 @@ def _worker(rank, args, port):
         sh = int(stream.cuda_stream)
         slot = ((gen - 1) % L) % depth
         val = stamp_value(gen, rank)
+        src_ptr = srcs[peer].data_ptr()
         _check(
             cuda.cuMemsetD32Async(src_ptr, val, B // 4, sh),
             "stamp memset",
@@ -157,7 +168,7 @@ def _worker(rank, args, port):
             "stamp copy",
         )
 
-    sender = NospinSenderThread(
+    lanes = NospinLanes(
         counters=counters,
         dwdp_rank=rank,
         dwdp_size=N,
@@ -172,7 +183,7 @@ def _worker(rank, args, port):
         log(f"config: L={L} depth={depth} gaps={gaps} block={B}B gens={gens}")
 
     dist.barrier()
-    sender.start()
+    lanes.advance(args.runway)  # prime the runway (prefetch_first_layers)
 
     # --- receiver loop ---
     my_gens = gens if (not args.asym or rank == 0) else args.gens_small
@@ -196,10 +207,18 @@ def _worker(rank, args, port):
                         f"min={mn} max={mx} expected={exp}"
                     )
         counters.publish_consume(g, compute_stream)
+        lanes.advance(g + args.runway)  # hook: top up the lanes
         if args.compute_ms > 0:
-            torch.cuda.synchronize()
+            compute_stream.synchronize()
             time.sleep(args.compute_ms / 1000.0)
-    torch.cuda.synchronize()
+    if args.asym and rank != 0:
+        # Run-ahead: pre-enqueue every remaining push, then block this host
+        # thread at the barrier. rank0 must still receive all generations
+        # purely via device-side gate resolution.
+        lanes.advance(gens + args.runway)
+    # NOT torch.cuda.synchronize(): lanes toward stalled receivers are
+    # legitimately parked on device gates; only the consume loop must be done.
+    compute_stream.synchronize()
     elapsed = time.time() - t0
 
     if args.bw:
@@ -208,10 +227,13 @@ def _worker(rank, args, port):
             f"= {gb / elapsed:.1f} GB/s")
 
     log(f"receive loop done ({my_gens} gens, {elapsed:.2f}s), waiting peers...")
-    dist.barrier()  # sender threads keep feeding busy ranks while we wait here
-    sender.stop()
-    if sender.failed:
-        errors.append("sender thread died (see traceback above)")
+    dist.barrier()  # asym: idle hosts sit blocked here while rank0 consumes
+    # Drain before teardown: jump every cons word to `gens` so all enqueued
+    # generations (<= gens + runway; min WAR gap = runway) pass their gates,
+    # then wait for the whole device to go idle before unmapping IPC memory.
+    counters.publish_consume(gens, compute_stream)
+    torch.cuda.synchronize()
+    dist.barrier()
 
     # --- results ---
     n_err = torch.tensor([len(errors)], dtype=torch.int64)

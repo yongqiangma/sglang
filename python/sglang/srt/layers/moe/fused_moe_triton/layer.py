@@ -1347,6 +1347,13 @@ class FusedMoE(torch.nn.Module):
         if self._dwdp_bound:
             dwdp_mgr = get_global_dwdp_manager()
             dwdp_mgr.wait_prefetch(self.layer_id)
+            if hidden_states.shape[0] == 0:
+                # DWDP no-spin IDLE pass: tick the generation clock (wait +
+                # record, keeping every rank's counters in lockstep) but skip
+                # the expert core -- the dsv4 fused kernels (e.g.
+                # silu_and_mul_masked_post_quant) reject 0-token launches.
+                dwdp_mgr.record_compute_and_prefetch_next(self.layer_id)
+                return hidden_states
 
         dispatch_output = self.dispatcher.dispatch(
             hidden_states=hidden_states, topk_output=topk_output
