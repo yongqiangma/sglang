@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import mmap
 import os
+import uuid
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from cuda.bindings import driver as cuda
@@ -341,6 +344,17 @@ class PushCounterSet:
       * sender (per-peer lane streams, device-gated): wait_peer_done (admit),
         war_guard (WAR), signal_done
     See push_nospin_enabled() and weight_manager_push.NospinLanes.
+
+    Host-visible cons mirror: each rank additionally owns a 4 KiB /dev/shm
+    file (page-locked via cuMemHostRegister). publish_consume enqueues a
+    4-byte DtoH copy of the cons word into it, stream-ordered behind the
+    device-word write. Peers mmap the file read-only, so the demand-clocked
+    sender thread polls a peer's cons with a PLAIN CPU LOAD
+    (peer_cons_host) — zero CUDA driver calls on the polling path. This is
+    what lets the sender thread survive the driver-lock convoy that froze
+    the FIX 7 snapshot()-polling thread (docs FIX 8 root cause 1): a stale
+    (lower) read only delays sending — the monotonic device-side war_guard
+    stays the correctness backstop.
     """
 
     def __init__(
@@ -380,6 +394,28 @@ class PushCounterSet:
         self._peer_ctrl: Dict[int, int] = {}
         self._open_cache: Dict[bytes, int] = {}
 
+        # Host-visible cons mirror I OWN: a 4 KiB /dev/shm file, mmap'd
+        # (page-aligned by construction) and page-locked so the DtoH mirror
+        # copy in publish_consume is truly async. Peers attach read-only.
+        self._mirror_path = (
+            f"/dev/shm/dwdp_cons_r{dwdp_rank}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        )
+        fd = os.open(self._mirror_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        os.ftruncate(fd, 4096)
+        self._mirror_mmap = mmap.mmap(fd, 4096)
+        os.close(fd)
+        # from_buffer pins the mmap for the process lifetime (we never close it;
+        # the fd is gone and unlink happens in release, so nothing leaks).
+        self._mirror_cbuf = (ctypes.c_char * 4096).from_buffer(self._mirror_mmap)
+        self._mirror_addr = ctypes.addressof(self._mirror_cbuf)
+        _check(
+            cuda.cuMemHostRegister(self._mirror_addr, 4096, 0),
+            "cuMemHostRegister cons mirror",
+        )
+        # Peer mirrors (attached after exchange): plain-CPU-read int32 views.
+        self._peer_mirror_mmaps: Dict[int, mmap.mmap] = {}
+        self._peer_cons_view: Dict[int, "np.ndarray"] = {}
+
         if group is not None:
             self._exchange(group)
 
@@ -393,15 +429,24 @@ class PushCounterSet:
 
     def _exchange(self, group: dist.ProcessGroup) -> None:
         cpu_group = group.cpu_group
-        my_payload = _mem_handle_with_offset(self._ctrl_ptr)
+        my_payload = (
+            _mem_handle_with_offset(self._ctrl_ptr),
+            self._mirror_path,
+        )
         all_payloads = [None] * self._dwdp_size
         dist.all_gather_object(all_payloads, my_payload, group=cpu_group)
         for peer in range(self._dwdp_size):
             if peer == self._dwdp_rank:
                 continue
+            mem_payload, mirror_path = all_payloads[peer]
             self._peer_ctrl[peer] = _open_mem_with_offset(
-                all_payloads[peer], self._open_cache
+                mem_payload, self._open_cache
             )
+            fd = os.open(mirror_path, os.O_RDONLY)
+            m = mmap.mmap(fd, 4096, prot=mmap.PROT_READ)
+            os.close(fd)
+            self._peer_mirror_mmaps[peer] = m
+            self._peer_cons_view[peer] = np.frombuffer(m, dtype=np.int32, count=1)
 
     # --- receiver role (main thread, compute stream) ---
 
@@ -427,7 +472,10 @@ class PushCounterSet:
 
     def publish_consume(self, gen: int, stream: torch.cuda.Stream) -> None:
         """WAR release: publish that my compute consumed generation `gen`, so
-        senders may overwrite the ring slot it occupied."""
+        senders may overwrite the ring slot it occupied. Also mirrors the cons
+        word into my host-visible /dev/shm page (stream-ordered behind the
+        device write) for the peers' sender threads to poll without any
+        driver call."""
         if self._debug:
             logger.info(
                 f"[nospin-debug] publish_consume rank={self._dwdp_rank} gen={gen}"
@@ -441,6 +489,21 @@ class PushCounterSet:
             ),
             f"publish_consume g{gen}",
         )
+        _check(
+            cuda.cuMemcpyDtoHAsync(
+                self._mirror_addr,
+                self._ctrl_ptr + self._cons_offset(),
+                4,
+                int(stream.cuda_stream),
+            ),
+            f"publish_consume mirror g{gen}",
+        )
+
+    def peer_cons_host(self, peer_rank: int) -> int:
+        """Plain CPU load of `peer_rank`'s mirrored cons word — the sender
+        thread's polling primitive. No driver call; may lag the device word
+        (monotonic, so a stale read only delays sending, never over-admits)."""
+        return int(self._peer_cons_view[peer_rank][0])
 
     # --- sender role (per-peer lane streams, device-gated) ---
 
@@ -531,6 +594,13 @@ class PushCounterSet:
             cuda.cuIpcCloseMemHandle(base)
         self._open_cache.clear()
         self._peer_ctrl.clear()
+        # Cons mirror: unregister + unlink my /dev/shm page. The mmaps stay
+        # open on purpose — the ctypes/numpy views pin them (closing would
+        # raise BufferError) and the process is tearing down anyway; unlink
+        # removes the name so nothing persists after exit.
+        cuda.cuMemHostUnregister(self._mirror_addr)
+        os.unlink(self._mirror_path)
+        self._peer_cons_view.clear()
 
 
 

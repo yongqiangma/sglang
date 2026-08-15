@@ -5,16 +5,29 @@ Cross-rank WAR (star-shaped, no forwarding chain). Each iter:
   sender role: WAR-wait each peer's consume -> push my home shard -> record push_ev
   receiver role: RAW-wait all senders' push -> compute -> record consume_ev
 
-No-spin path (SGLANG_DWDP_PUSH_NOSPIN=1): sending runs on device-gated
-per-peer lane streams (NospinLanes). The receive buffer is a ring of
-depth = SGLANG_DWDP_PUSH_RUNWAY + 1 slots with layers statically bound to
-moe_order % depth; the main thread pre-enqueues each generation's push
-runway generations ahead, gated on the device by Latin-square admit waits
-and a WAR wait on the receiver's consume counter — no host thread on the
-cross-rank critical path (see NospinLanes docstring for why that deadlocks).
+No-spin path (SGLANG_DWDP_PUSH_NOSPIN=1), per the dwdp push scheme — the
+transfer payload is the constant home shard loaded at link setup, so sending
+is fully decoupled from this rank's forward:
+
+  * SENDER = one persistent host thread per rank (NospinSenderThread). It
+    follows each peer receiver's published cons counter (the demand clock,
+    polled as a plain CPU load of the peer's host-visible mirror — zero
+    driver calls) and keeps that peer's lane stream fed exactly as far as
+    the WAR gaps allow. It never looks at local forward progress, so a busy
+    rank's tail keeps being fed by idle peers' sender threads.
+  * RECEIVER = no thread at all. wait_prefetch parks the N-1 per-sender
+    done-word waits on a DEDICATED recv stream (queue-level
+    cuStreamWaitValue), and the compute stream picks up one lightweight
+    event dependency at the exact MoE point. An idle rank runs no forward,
+    calls no hook, produces no wait.
+  * The receive buffer is a ring of depth = SGLANG_DWDP_PUSH_RUNWAY + 1
+    slots, layers statically bound to moe_order % depth; lane packets stay
+    guarded on-device by Latin-square admit waits + a WAR wait as backstops
+    (host pacing makes the WAR wait pre-satisfied at enqueue time).
+
 The main-thread hooks reduce to queue-level counter ops: wait_prefetch waits
-the per-sender done words, record_compute publishes the consume counter and
-tops up the lanes.
+the per-sender done words (via the recv stream), record_compute publishes
+the consume counter (device word + host mirror).
 
 Reference: logs/nsys_capture/p2p_push_4proc.py (event path),
 logs/nsys_capture/p2p_push_sender_thread.py (no-spin prototype)
@@ -24,6 +37,7 @@ from __future__ import annotations
 
 import bisect
 import logging
+import threading
 import time
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Tuple
@@ -69,26 +83,26 @@ def _compute_war_gaps(num_steps: int, depth: int) -> List[int]:
 
 
 class NospinLanes:
-    """Device-gated per-peer push lanes for the no-spin path (one set per rank).
+    """Per-peer push lane streams for the no-spin path (one set per rank).
 
-    Every generation's push is pre-enqueued from the MAIN thread onto a
-    dedicated per-peer lane stream, gated entirely by device-side waits:
-    admit (rotated Latin-square order via the other senders' done words at the
-    receiver, in-degree <= 1 per receiver), then WAR (the receiver's consume
-    counter freed the ring slot). No host thread sits on the cross-rank
-    critical path: once enqueued, the ranks' lanes resolve each other on the
-    device even while every host thread in every process is blocked.
+    Each peer receiver gets a dedicated lane stream. The sender thread calls
+    advance_demand(peer, cons) with the peer's freshly polled cons clock and
+    the lane enqueues every generation the WAR gaps admit
+    (cons >= gen - gap[(gen-1) % num_steps]), so nothing is submitted whose
+    WAR condition is not already TRUE on the host — the device-side gates in
+    _enqueue_gen (Latin-square admit via the other senders' done words at the
+    receiver, in-degree <= 1 per receiver, then the WAR wait) are pure
+    backstops. A lane can still briefly park on the admit gate when another
+    sender's thread is behind; that self-resolves on the device because every
+    sender thread paces on the SAME receiver clock. Per-peer streams mean a
+    receiver that stopped consuming parks only its own lane.
 
-    Why not a host sender thread (the previous no-spin design): in the real
-    server the scheduler's run-ahead fills the parked compute stream's launch
-    queue, and triton/DeepGEMM JIT loads take driver paths that block while
-    serializing the whole process's CUDA submission; the sender thread's
-    snapshot/submit calls froze with it, and since unparking a peer's compute
-    stream required THIS host thread to submit new pushes, the ranks
-    deadlocked in a cross-process host-dependency cycle (scheduler watchdog
-    timeouts in warmup and under load; docs FIX 8). Per-peer lane streams also
-    avoid the single-egress head-of-line parking that sank the inline variant:
-    a receiver that stopped consuming parks only its own lane.
+    max_gen (tests only): hard cap on the generations a lane may enqueue, so
+    a finite run can drain to quiescence before teardown. Production passes
+    None (a server pushes for the process lifetime).
+
+    Thread-safety: after the sender thread starts it is the ONLY caller of
+    advance_demand; quiesced() is a GIL-atomic read usable from any thread.
     """
 
     def __init__(
@@ -100,12 +114,14 @@ class NospinLanes:
         num_steps: int,
         enqueue_payload: Callable[[int, int, torch.cuda.Stream], None],
         device_id: int,
+        max_gen: Optional[int] = None,
     ) -> None:
         self._counters = counters
         self._dwdp_rank = dwdp_rank
         self._dwdp_size = dwdp_size
         self._num_steps = num_steps
         self._enqueue_payload = enqueue_payload
+        self._max_gen = max_gen
 
         self._gaps = _compute_war_gaps(num_steps, depth)
         device = torch.device("cuda", device_id)
@@ -117,6 +133,10 @@ class NospinLanes:
         }
         # Next generation to enqueue, per receiver (generations count from 1).
         self._next_gen: Dict[int, int] = {p: 1 for p in self._order}
+
+    @property
+    def peers(self) -> List[int]:
+        return list(self._order)
 
     def _war_threshold(self, gen: int) -> int:
         return max(0, gen - self._gaps[(gen - 1) % self._num_steps])
@@ -138,18 +158,96 @@ class NospinLanes:
         self._enqueue_payload(peer, gen, stream)
         self._counters.signal_done(peer, gen, stream)
 
-    def advance(self, upto_gen: int) -> None:
-        """Enqueue every not-yet-enqueued generation <= upto_gen on all lanes.
+    def advance_demand(self, peer: int, cons: int, limit: int = 16) -> int:
+        """Feed `peer`'s lane as far as its demand clock `cons` admits.
 
-        Monotonic and idempotent; called from the main thread's hooks (primed
-        with upto_gen=runway, then cons_gen+runway per consumed generation).
+        Enqueues generation g while cons >= g - gap[(g-1) % num_steps] (the
+        exact WAR-safety condition — the device war_guard for g then waits on
+        an already-satisfied value). cons=0 admits the initial runway
+        (thresholds <= 0), so no separate priming step exists. `limit` bounds
+        work per call so one peer cannot monopolize the sender thread.
+        Returns the number of generations enqueued.
         """
-        for peer in self._order:
-            gen = self._next_gen[peer]
-            while gen <= upto_gen:
-                self._enqueue_gen(peer, gen)
-                gen += 1
-            self._next_gen[peer] = gen
+        gen = self._next_gen[peer]
+        n = 0
+        while n < limit and (self._max_gen is None or gen <= self._max_gen):
+            if cons < self._war_threshold(gen):
+                break
+            self._enqueue_gen(peer, gen)
+            gen += 1
+            n += 1
+        self._next_gen[peer] = gen
+        return n
+
+    def quiesced(self) -> bool:
+        """True once every lane has enqueued all generations up to max_gen
+        (tests only; meaningless without a max_gen cap)."""
+        if self._max_gen is None:
+            return False
+        return all(g > self._max_gen for g in self._next_gen.values())
+
+
+class NospinSenderThread:
+    """Persistent per-rank sender thread (the scheme's point 2).
+
+    A daemon host thread that follows each peer receiver's demand clock and
+    keeps that peer's lane stream refilled, fully decoupled from the local
+    forward: the payload is the constant home shard loaded at link setup, so
+    it can be copied at any time, and an idle rank's thread keeps feeding its
+    busy peers (this is what breaks the FIX 8 tail-starvation deadlock).
+
+    The polling primitive is counters.peer_cons_host — a plain CPU load of
+    the peer's host-visible cons mirror, NO driver call — so the loop cannot
+    be captured by the triton/DeepGEMM JIT driver-lock convoys that froze the
+    FIX 7 sender thread (that design polled with blocking DtoH +
+    cuStreamSynchronize). The only driver interaction left is the enqueue-only
+    submission inside advance_demand, and host pacing guarantees each packet's
+    WAR wait is already satisfied at submit time; a convoy can therefore delay
+    feeding by at most the runway, never form a dependency cycle.
+    """
+
+    _IDLE_SLEEP_S = 50e-6
+
+    def __init__(
+        self,
+        lanes: NospinLanes,
+        counters: PushCounterSet,
+        device_id: int,
+        dwdp_rank: int,
+    ) -> None:
+        self._lanes = lanes
+        self._counters = counters
+        self._device_id = device_id
+        self._stop_evt = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"dwdp-push-sender-r{dwdp_rank}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        torch.cuda.set_device(self._device_id)
+        peers = self._lanes.peers
+        while not self._stop_evt.is_set():
+            progressed = 0
+            for peer in peers:
+                cons = self._counters.peer_cons_host(peer)
+                progressed += self._lanes.advance_demand(peer, cons)
+            if progressed == 0:
+                # All demand satisfied; yield the core without a driver call.
+                time.sleep(self._IDLE_SLEEP_S)
+
+    def stop(self, timeout: float = 10.0) -> None:
+        self._stop_evt.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+            if self._thread.is_alive():
+                logger.warning(
+                    "DWDP nospin sender thread did not stop within %.1fs", timeout
+                )
 
 
 class DWDPWeightManagerPush:
@@ -229,14 +327,18 @@ class DWDPWeightManagerPush:
         self._local_start = weight_buffer.local_start
         self._local_end = weight_buffer.local_end
 
-        # No-spin: precompute the raw copy plan and stand up the device-gated
-        # lanes (primed in prefetch_first_layers, after DWDP setup finished).
+        # No-spin: precompute the raw copy plan, stand up the lanes and START
+        # the persistent demand-clocked sender thread. Everything the thread
+        # touches is ready here: the counter blocks and cons mirrors were
+        # exchanged in IpcEventSet's ctor (collective), dst_write_views map
+        # peer buffers whose VAs are setup-time-fixed, and the payload is the
+        # constant home shard — pushing may begin before peers finish the rest
+        # of their setup.
         self._lanes: Optional[NospinLanes] = None
-        self._runway = 0
+        self._sender: Optional[NospinSenderThread] = None
         if self._use_nospin:
             self._recv_gen = 0
             self._cons_gen = 0
-            self._runway = weight_buffer.num_slots - 1
             self._recv_stream = torch.cuda.Stream(device=device)
             self._recv_ready_ev = torch.cuda.Event()
             self._push_plan, self._push_plan_bytes = self._build_push_plan()
@@ -249,12 +351,20 @@ class DWDPWeightManagerPush:
                 enqueue_payload=self._enqueue_push_payload,
                 device_id=weight_buffer.device_id,
             )
+            self._sender = NospinSenderThread(
+                lanes=self._lanes,
+                counters=self._ipc_events.counters,
+                device_id=weight_buffer.device_id,
+                dwdp_rank=dwdp_rank,
+            )
+            self._sender.start()
 
         logger.info(
             f"WeightManagerPush rank={dwdp_rank}/{dwdp_size}, "
             f"{len(moe_layer_indices)} MoE layers, weights={weight_names}"
             + (
-                f", NO-SPIN device-gated lanes (depth={weight_buffer.num_slots})"
+                f", NO-SPIN demand-clocked sender thread "
+                f"(depth={weight_buffer.num_slots})"
                 if self._use_nospin
                 else ""
             )
@@ -472,11 +582,11 @@ class DWDPWeightManagerPush:
             self._check_gen_layer(
                 self._cons_gen, layer_idx, "record_compute_and_prefetch_next"
             )
-            # WAR release: publish consume=gen (the lanes' war_guard waits on it),
-            # then top up the lanes: enqueue generation gen+runway's push, gated
-            # entirely on the device.
+            # WAR release: publish consume=gen — device word (for the lanes'
+            # war_guard) + async DtoH into my host mirror, which every peer's
+            # sender thread polls as its demand clock. Refilling is entirely
+            # the sender threads' job; nothing more to do here.
             self._ipc_events.counters.publish_consume(self._cons_gen, compute_stream)
-            self._lanes.advance(self._cons_gen + self._runway)
             return
 
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
@@ -491,9 +601,9 @@ class DWDPWeightManagerPush:
 
     def prefetch_first_layers(self) -> None:
         if self._use_nospin:
-            # Prime each receiver's runway (generations 1..runway). advance()
-            # is monotonic, so this is a no-op on every later forward.
-            self._lanes.advance(self._runway)
+            # No priming needed: cons=0 already admits the initial runway
+            # (WAR thresholds <= 0), so the sender thread starts feeding every
+            # peer the moment it spins up in the ctor.
             return
         if len(self._moe_layer_indices) >= 1:
             self.prefetch_layer(self._moe_layer_indices[0])
@@ -555,6 +665,11 @@ class DWDPWeightManagerPush:
 
     def release(self) -> None:
         self.log_transfer_stats(tag="final")
+        # Stop the sender thread BEFORE tearing down counters/buffers: it
+        # polls the peer cons mirrors and submits copies against them.
+        if self._sender is not None:
+            self._sender.stop()
+            self._sender = None
         self._lanes = None
         if self._ipc_events is not None:
             self._ipc_events.release()
