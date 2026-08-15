@@ -37,6 +37,11 @@ from __future__ import annotations
 
 import bisect
 import logging
+import os
+import pickle
+import select
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -55,31 +60,12 @@ from sglang.srt.layers.moe.dwdp.checksum_probe import (
     probe_layer_checksums,
 )
 from sglang.srt.layers.moe.dwdp.layout import PeerRanges, lookup_owner
+from sglang.srt.layers.moe.dwdp.push_sender_proc import _compute_war_gaps
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
 logger = logging.getLogger(__name__)
 
 _XFER_LOG_INTERVAL_S = 20.0
-
-
-def _compute_war_gaps(num_steps: int, depth: int) -> List[int]:
-    """WAR distance (in generations) before each MoE step's slot is reused.
-
-    With layers statically bound to slot moe_order % depth, step i's slot was
-    last used depth generations ago WITHIN a pass (i >= depth), but for the
-    first `depth` steps of a pass the previous occupant is the LAST user of
-    that slot in the previous pass — j = i + depth*((num_steps-1-i)//depth)
-    steps into that pass — giving gap = i + num_steps - j. Sending generation
-    g therefore requires cons >= g - gap[(g-1) % num_steps].
-    """
-    gaps = []
-    for i in range(num_steps):
-        if i >= depth:
-            gaps.append(depth)
-        else:
-            j = i + depth * ((num_steps - 1 - i) // depth)
-            gaps.append(i + num_steps - j)
-    return gaps
 
 
 class NospinLanes:
@@ -231,11 +217,34 @@ class NospinSenderThread:
     def _run(self) -> None:
         torch.cuda.set_device(self._device_id)
         peers = self._lanes.peers
+        # Heartbeat: proves the thread is alive and shows per-peer demand
+        # state. If heartbeats continue but next_gen doesn't move, the stall
+        # is device-side (a parked gate); if they stop, this thread is
+        # host-blocked. 0 disables.
+        hb_every = float(os.environ.get("SGLANG_DWDP_SENDER_HB_S", "10"))
+        hb_next = time.time() + hb_every if hb_every > 0 else float("inf")
+        n_iter = 0
         while not self._stop_evt.is_set():
+            n_iter += 1
             progressed = 0
             for peer in peers:
                 cons = self._counters.peer_cons_host(peer)
                 progressed += self._lanes.advance_demand(peer, cons)
+            if time.time() >= hb_next:
+                hb_next = time.time() + hb_every
+                state = {
+                    p: (
+                        self._lanes._next_gen[p],
+                        self._counters.peer_cons_host(p),
+                    )
+                    for p in peers
+                }
+                logger.info(
+                    "[dwdp-sender-hb] iter=%d my_cons(dev)=%d peer:(next_gen,cons)=%s",
+                    n_iter,
+                    self._counters.my_cons_host(),
+                    state,
+                )
             if progressed == 0:
                 # All demand satisfied; yield the core without a driver call.
                 time.sleep(self._IDLE_SLEEP_S)
@@ -327,43 +336,70 @@ class DWDPWeightManagerPush:
         self._local_start = weight_buffer.local_start
         self._local_end = weight_buffer.local_end
 
-        # No-spin: precompute the raw copy plan, stand up the lanes and START
-        # the persistent demand-clocked sender thread. Everything the thread
-        # touches is ready here: the counter blocks and cons mirrors were
-        # exchanged in IpcEventSet's ctor (collective), dst_write_views map
-        # peer buffers whose VAs are setup-time-fixed, and the payload is the
-        # constant home shard — pushing may begin before peers finish the rest
-        # of their setup.
+        # No-spin: start the persistent demand-clocked SENDER. Everything the
+        # sender touches is ready here: the counter blocks and cons mirrors
+        # were exchanged in IpcEventSet's ctor (collective), dst_write_views
+        # map peer buffers whose VAs are setup-time-fixed, and the payload is
+        # the constant home shard — pushing may begin before peers finish the
+        # rest of their setup.
+        #
+        # Default: a SEPARATE PROCESS with its own CUDA context
+        # (push_sender_proc.py). An in-process thread shares this process's
+        # context lock with the forward, so any mid-forward context-quiescing
+        # driver call (empty_cache/cudaFree, triton first-launch cuModuleLoad)
+        # blocks the sender and deadlocks the mesh cross-rank — observed live,
+        # see push_sender_proc's docstring. SGLANG_DWDP_SENDER_IN_THREAD=1
+        # keeps the old in-process thread (integration tests / debugging).
         self._lanes: Optional[NospinLanes] = None
         self._sender: Optional[NospinSenderThread] = None
+        self._sender_proc: Optional[subprocess.Popen] = None
         if self._use_nospin:
             self._recv_gen = 0
             self._cons_gen = 0
             self._recv_stream = torch.cuda.Stream(device=device)
             self._recv_ready_ev = torch.cuda.Event()
-            self._push_plan, self._push_plan_bytes = self._build_push_plan()
-            self._lanes = NospinLanes(
-                counters=self._ipc_events.counters,
-                dwdp_rank=dwdp_rank,
-                dwdp_size=dwdp_size,
-                depth=weight_buffer.num_slots,
-                num_steps=len(self._moe_layer_indices),
-                enqueue_payload=self._enqueue_push_payload,
-                device_id=weight_buffer.device_id,
-            )
-            self._sender = NospinSenderThread(
-                lanes=self._lanes,
-                counters=self._ipc_events.counters,
-                device_id=weight_buffer.device_id,
-                dwdp_rank=dwdp_rank,
-            )
-            self._sender.start()
+            in_thread = os.environ.get(
+                "SGLANG_DWDP_SENDER_IN_THREAD", "0"
+            ).lower() in ("1", "true", "yes")
+            if in_thread:
+                self._push_plan, self._push_plan_bytes = self._build_push_plan()
+                self._lanes = NospinLanes(
+                    counters=self._ipc_events.counters,
+                    dwdp_rank=dwdp_rank,
+                    dwdp_size=dwdp_size,
+                    depth=weight_buffer.num_slots,
+                    num_steps=len(self._moe_layer_indices),
+                    enqueue_payload=self._enqueue_push_payload,
+                    device_id=weight_buffer.device_id,
+                )
+                self._sender = NospinSenderThread(
+                    lanes=self._lanes,
+                    counters=self._ipc_events.counters,
+                    device_id=weight_buffer.device_id,
+                    dwdp_rank=dwdp_rank,
+                )
+                self._sender.start()
+            else:
+                self._spawn_sender_proc()
+            # Debug aid: yama ptrace_scope blocks py-spy here, so let
+            # `kill -USR2 <scheduler pid>` dump every Python thread's stack
+            # into the log (shows where a frozen thread is blocked).
+            try:
+                import faulthandler
+                import signal as _signal
+
+                faulthandler.register(
+                    _signal.SIGUSR2, all_threads=True, chain=True
+                )
+            except (ImportError, ValueError, RuntimeError):
+                pass  # not the main thread / unsupported platform
 
         logger.info(
             f"WeightManagerPush rank={dwdp_rank}/{dwdp_size}, "
             f"{len(moe_layer_indices)} MoE layers, weights={weight_names}"
             + (
-                f", NO-SPIN demand-clocked sender thread "
+                f", NO-SPIN demand-clocked sender "
+                f"{'thread' if self._sender is not None else 'process'} "
                 f"(depth={weight_buffer.num_slots})"
                 if self._use_nospin
                 else ""
@@ -527,6 +563,168 @@ class DWDPWeightManagerPush:
             )
         self._record_xfer(layer_idx, self._push_plan_bytes[(peer_rank, layer_idx)])
 
+    def _build_sender_proc_spec(self) -> dict:
+        """Everything the sender PROCESS needs to rebuild the copy plan and
+        counters in ITS OWN CUDA context (see push_sender_proc.sender_main):
+        fabric handle bytes for the peer buffer pages and my home-shard
+        allocations, cuIpc payloads for the peer counter blocks, /dev/shm
+        mirror paths, and the plan as (allocation, offset) pairs — the parent's
+        raw VAs are meaningless in the child."""
+        wb = self._weight_buffer
+        tr = self._transport
+        counters = self._ipc_events.counters
+        fabric = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        depth = wb.num_slots
+        if tr is None or tr.all_page_handles is None:
+            raise RuntimeError(
+                "DWDP no-spin sender process needs the transport's dst-buffer "
+                "exchange (export_and_import_dst_buffers) to have run"
+            )
+
+        src_handles: Dict[Tuple[int, str], Tuple[bytes, int]] = {}
+
+        def _src_handle(layer_idx: int, name: str) -> Tuple[int, str]:
+            key = (layer_idx, name)
+            if key not in src_handles:
+                raw = tr.handle_set.get_handle(layer_idx, name)
+                size = int(tr.handle_set.get_size(layer_idx, name))
+                fh = _check(
+                    cuda.cuMemExportToShareableHandle(raw, fabric, 0),
+                    f"export src handle l{layer_idx} {name}",
+                )
+                src_handles[key] = (bytes(fh.data), size)
+            return key
+
+        plan: Dict[int, List[List[Tuple]]] = {}
+        for peer_rank in range(self._dwdp_size):
+            if peer_rank == self._dwdp_rank:
+                continue
+            steps: List[List[Tuple]] = []
+            for layer_idx in self._moe_layer_indices:
+                slot = wb.buffer_index_for_layer(layer_idx)
+                va_base, va_size = tr.dst_slot_vas[(peer_rank, slot)]
+                entries: List[Tuple] = []
+                for name in self._weight_names:
+                    key = (peer_rank, layer_idx, name)
+                    if key not in self._dst_write_views:
+                        continue
+                    layout = wb._layouts[layer_idx][name]
+                    full_t = wb.get_full_tensor(layer_idx, name)
+                    home_shard = full_t[self._local_start : self._local_end]
+                    expert_bytes = (
+                        home_shard.numel()
+                        // home_shard.shape[0]
+                        * home_shard.element_size()
+                    )
+                    if expert_bytes != layout.expert_bytes:
+                        raise RuntimeError(
+                            f"DWDP sender spec: expert_bytes mismatch "
+                            f"l{layer_idx} {name}: {expert_bytes} != "
+                            f"{layout.expert_bytes}"
+                        )
+                    for dst_tensor, ov_start, ov_end in self._dst_write_views[key]:
+                        s = ov_start - self._local_start
+                        e = ov_end - self._local_start
+                        nbytes = (e - s) * expert_bytes
+                        dst_bytes = dst_tensor.numel() * dst_tensor.element_size()
+                        if nbytes != dst_bytes:
+                            raise RuntimeError(
+                                f"DWDP sender spec size mismatch: peer={peer_rank} "
+                                f"layer={layer_idx} {name} src={nbytes} dst={dst_bytes}"
+                            )
+                        # Home shard experts sit in the per-(layer,name) mnnvl
+                        # allocation at data_offset (== local_start's byte
+                        # offset within the handle; see weight_buffer layout).
+                        src_off = layout.data_offset + s * expert_bytes
+                        skey = _src_handle(layer_idx, name)
+                        if src_off < 0 or src_off + nbytes > src_handles[skey][1]:
+                            raise RuntimeError(
+                                f"DWDP sender spec: src range out of handle: "
+                                f"l{layer_idx} {name} off={src_off} n={nbytes} "
+                                f"phys={src_handles[skey][1]}"
+                            )
+                        dst_off = int(dst_tensor.data_ptr()) - va_base
+                        if dst_off < 0 or dst_off + nbytes > va_size:
+                            raise RuntimeError(
+                                f"DWDP sender spec: dst range out of slot map: "
+                                f"peer={peer_rank} slot={slot} off={dst_off} "
+                                f"n={nbytes} size={va_size}"
+                            )
+                        entries.append((skey, int(src_off), int(slot), int(dst_off), int(nbytes)))
+                steps.append(entries)
+            plan[peer_rank] = steps
+
+        peer_slot_pages = {}
+        for peer_rank in range(self._dwdp_size):
+            if peer_rank == self._dwdp_rank:
+                continue
+            for slot in range(depth):
+                pages = tr.all_page_handles[peer_rank][slot]
+                if pages:
+                    peer_slot_pages[(peer_rank, slot)] = list(pages)
+
+        return {
+            "dwdp_rank": self._dwdp_rank,
+            "dwdp_size": self._dwdp_size,
+            "device_id": wb.device_id,
+            "depth": depth,
+            "num_steps": len(self._moe_layer_indices),
+            "hb_s": float(os.environ.get("SGLANG_DWDP_SENDER_HB_S", "10")),
+            "parent_pid": os.getpid(),
+            "page_size": tr.dst_page_size,
+            "granularity": wb._granularity,
+            "peer_slot_pages": peer_slot_pages,
+            "src_handles": src_handles,
+            "peer_ctrl": dict(counters._peer_ctrl_payloads),
+            "peer_mirrors": dict(counters._peer_mirror_paths),
+            "my_mirror": counters._mirror_path,
+            "plan": plan,
+        }
+
+    def _spawn_sender_proc(self) -> None:
+        spec = self._build_sender_proc_spec()
+        proc_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "push_sender_proc.py"
+        )
+        ready_r, ready_w = os.pipe()
+        try:
+            # Run the FILE directly (not -m): the child imports only stdlib +
+            # cuda.bindings — no torch, no sglang package chain.
+            self._sender_proc = subprocess.Popen(
+                [sys.executable, proc_path, str(ready_w)],
+                stdin=subprocess.PIPE,
+                pass_fds=(ready_w,),
+                close_fds=True,
+            )
+        finally:
+            os.close(ready_w)
+        try:
+            self._sender_proc.stdin.write(pickle.dumps(spec))
+            self._sender_proc.stdin.close()
+            # Fail fast if the child dies during setup, instead of parking
+            # every peer's recv stream until their watchdogs fire.
+            deadline = time.time() + 120.0
+            got = b""
+            while time.time() < deadline:
+                r, _, _ = select.select([ready_r], [], [], 1.0)
+                if r:
+                    got = os.read(ready_r, 1)
+                    break
+                if self._sender_proc.poll() is not None:
+                    break
+            if got != b"R":
+                raise RuntimeError(
+                    f"DWDP no-spin sender process failed to start "
+                    f"(exit={self._sender_proc.poll()}); see "
+                    f"[dwdp-sender-proc r{self._dwdp_rank}] in the server log"
+                )
+            logger.info(
+                "DWDP no-spin sender process started (pid=%d)",
+                self._sender_proc.pid,
+            )
+        finally:
+            os.close(ready_r)
+
     def _check_gen_layer(self, gen: int, layer_idx: int, what: str) -> None:
         """The monotonic-counter protocol requires generation g <-> MoE step
         (g-1) % num_steps to stay in lockstep (a partial/aborted pass would
@@ -665,11 +863,18 @@ class DWDPWeightManagerPush:
 
     def release(self) -> None:
         self.log_transfer_stats(tag="final")
-        # Stop the sender thread BEFORE tearing down counters/buffers: it
-        # polls the peer cons mirrors and submits copies against them.
+        # Stop the sender BEFORE tearing down counters/buffers: it polls the
+        # peer cons mirrors and submits copies against them.
         if self._sender is not None:
             self._sender.stop()
             self._sender = None
+        if self._sender_proc is not None:
+            self._sender_proc.terminate()
+            try:
+                self._sender_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._sender_proc.kill()
+            self._sender_proc = None
         self._lanes = None
         if self._ipc_events is not None:
             self._ipc_events.release()

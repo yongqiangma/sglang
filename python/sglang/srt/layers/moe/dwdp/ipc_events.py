@@ -415,6 +415,11 @@ class PushCounterSet:
         # Peer mirrors (attached after exchange): plain-CPU-read int32 views.
         self._peer_mirror_mmaps: Dict[int, mmap.mmap] = {}
         self._peer_cons_view: Dict[int, "np.ndarray"] = {}
+        # Raw exchange payloads, retained so the sender PROCESS can re-open
+        # the peer control blocks / mirrors in its own context (the opened
+        # pointers above are only valid in THIS process).
+        self._peer_ctrl_payloads: Dict[int, Tuple[bytes, int]] = {}
+        self._peer_mirror_paths: Dict[int, str] = {}
 
         if group is not None:
             self._exchange(group)
@@ -439,6 +444,8 @@ class PushCounterSet:
             if peer == self._dwdp_rank:
                 continue
             mem_payload, mirror_path = all_payloads[peer]
+            self._peer_ctrl_payloads[peer] = (bytes(mem_payload[0]), int(mem_payload[1]))
+            self._peer_mirror_paths[peer] = mirror_path
             self._peer_ctrl[peer] = _open_mem_with_offset(
                 mem_payload, self._open_cache
             )
@@ -504,6 +511,12 @@ class PushCounterSet:
         thread's polling primitive. No driver call; may lag the device word
         (monotonic, so a stale read only delays sending, never over-admits)."""
         return int(self._peer_cons_view[peer_rank][0])
+
+    def my_cons_host(self) -> int:
+        """Plain CPU load of MY OWN mirror (diagnostics): shows how far the
+        device actually executed publish_consume, independent of host
+        run-ahead."""
+        return int.from_bytes(bytes(self._mirror_cbuf[:4]), "little")
 
     # --- sender role (per-peer lane streams, device-gated) ---
 
