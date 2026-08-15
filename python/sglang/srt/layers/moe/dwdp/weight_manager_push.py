@@ -182,6 +182,14 @@ class DWDPWeightManagerPush:
 
         device = torch.device("cuda", weight_buffer.device_id)
         self._copy_stream = torch.cuda.Stream(device=device)
+        # No-spin receiver: the queue-level cuStreamWaitValue RAW waits park a
+        # DEDICATED recv stream, never the compute stream. The compute stream
+        # picks up the dependency through a lightweight event recorded after
+        # the waits, exactly at the MoE point that actually needs the data —
+        # run-ahead work already enqueued on the compute stream is not blocked
+        # behind memop packets.
+        self._recv_stream: Optional[torch.cuda.Stream] = None
+        self._recv_ready_ev: Optional[torch.cuda.Event] = None
 
         # No-spin push (SGLANG_DWDP_PUSH_NOSPIN=1) takes precedence over the
         # semaphore: sending is delegated to NospinLanes (set up below, once
@@ -229,6 +237,8 @@ class DWDPWeightManagerPush:
             self._recv_gen = 0
             self._cons_gen = 0
             self._runway = weight_buffer.num_slots - 1
+            self._recv_stream = torch.cuda.Stream(device=device)
+            self._recv_ready_ev = torch.cuda.Event()
             self._push_plan, self._push_plan_bytes = self._build_push_plan()
             self._lanes = NospinLanes(
                 counters=self._ipc_events.counters,
@@ -427,8 +437,16 @@ class DWDPWeightManagerPush:
         if self._use_nospin:
             self._recv_gen += 1
             self._check_gen_layer(self._recv_gen, layer_idx, "wait_prefetch")
-            # RAW gate: all N-1 per-sender done words reached this generation.
-            self._ipc_events.counters.wait_all_landed(self._recv_gen, compute_stream)
+            # RAW gate on the dedicated recv stream: the N-1 per-sender
+            # cuStreamWaitValue packets park recv_stream, and the compute
+            # stream only waits the event recorded behind them. Reusing one
+            # event is safe: record(gen) and wait(gen) are issued back-to-back
+            # from this host thread, so every wait observes its own record.
+            self._ipc_events.counters.wait_all_landed(
+                self._recv_gen, self._recv_stream
+            )
+            self._recv_ready_ev.record(self._recv_stream)
+            compute_stream.wait_event(self._recv_ready_ev)
         else:
             buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
             self._ipc_events.wait_all_push(buf_idx, compute_stream)
