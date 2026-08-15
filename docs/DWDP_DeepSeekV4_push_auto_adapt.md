@@ -95,3 +95,24 @@ JIT 的 driver-lock convoy 下整线程冻结，而解冻 peer 的计算又依�
 **定位手段.** 方案原文 vs 代码走查（发送与 forward 耦合点：两处
 `lanes.advance` 调用）；FIX 7/FIX 8 根因记录（适配总结 §7/§8）推导出
 "轮询必须零 driver 调用"的约束，进而选定 /dev/shm 镜像方案。
+
+---
+
+## R1-3 — 移除 FIX 8 的 DP lockstep（发送线程使其失去存在必要）
+
+**现象 / 方案差距.** FIX 8 为绕开尾部饥饿死锁，在
+`dp_attn.py::prepare_mlp_sync_batch_raw` 里给 push+nospin 加了 DP
+lockstep：每步 1-int all_reduce `busy_flag`，只要有 rank 忙，空闲 rank
+就被迫跑 IDLE pass 来"替发送打点"。这与方案的"空闲 rank 不作为接收者、
+不产生任何等待"相悖，还引入每步一次跨 rank 集合通信和无谓的 IDLE 前向。
+
+**修复 + 相关代码（`dp_attn.py`）.** 删除 `_dwdp_push_nospin_enabled()`
+辅助函数与 lockstep 分支，恢复 `need_idle_batch = not dwdp and dp_size > 1`。
+根因已在 R1-2 消除：续料由常驻发送线程按 peer 的 cons 需求时钟驱动，与本
+rank 是否跑 forward 无关——空闲 rank 的发送线程照常给忙 rank 续料，
+忙 rank 的门自然打开；空闲 rank 自己不消费也就不发布 cons，peer 喂它的
+lane 至多停在门口（per-peer lane 互不干扰）。
+
+**验证.** `--asym` 集成测试即为该场景的最小重现（rank1..3 主线程完全
+阻塞，rank0 收满全部代数）；真实 server 场景由 smoke + 突发稳定性回归
+覆盖。

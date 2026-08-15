@@ -215,12 +215,6 @@ def _update_gather_batch(
     batch.can_run_dp_breakable_cuda_graph = mlp_sync_info.can_run_breakable_cuda_graph
 
 
-def _dwdp_push_nospin_enabled() -> bool:
-    from sglang.srt.layers.moe.dwdp.ipc_events import push_nospin_enabled
-
-    return push_nospin_enabled()
-
-
 def prepare_mlp_sync_batch_raw(
     local_batch: ScheduleBatch,
     dp_size: int,
@@ -334,25 +328,13 @@ def prepare_mlp_sync_batch_raw(
 
     # Decide whether to emit idle batch
     if skip_all_gather:
-        if dwdp and dp_size > 1 and _dwdp_push_nospin_enabled():
-            # The no-spin push protocol is edge-triggered: every rank must tick
-            # every generation (publish consume for the peers' WAR gates, feed
-            # its lanes for the peers' RAW/admit gates). DWDP ranks otherwise
-            # run independently, so a rank left idle at an uneven load tail
-            # stops ticking and the busy ranks' device gates freeze one runway
-            # later. Minimal lockstep: agree on "anyone busy" with a 1-int
-            # all-reduce and run IDLE passes alongside; the global DP buffers
-            # stay unpopulated (the DWDP model path keeps every token on-rank).
-            busy_flag = torch.tensor([num_tokens], dtype=torch.int64, device=device)
-            torch.distributed.all_reduce(
-                busy_flag, op=torch.distributed.ReduceOp.MAX, group=group
-            )
-            need_idle_batch = int(busy_flag.item()) > 0
-        else:
-            # Skip idle batch when attn-dp=1. Under DWDP (event path) ranks run
-            # independently: the CUDA events are level-triggered, so an idle
-            # rank's stale consume events keep senders unblocked.
-            need_idle_batch = not dwdp and dp_size > 1
+        # Skip idle batch when attn-dp=1. Under DWDP ranks run independently:
+        # the event path's CUDA events are level-triggered (an idle rank's
+        # stale consume events keep senders unblocked), and the no-spin push
+        # path's persistent sender threads follow each peer's cons demand
+        # clock regardless of the local forward — an idle rank keeps feeding
+        # its busy peers without running IDLE passes (no DP lockstep needed).
+        need_idle_batch = not dwdp and dp_size > 1
     else:
         need_idle_batch = max(mlp_sync_info.global_num_tokens) > 0
 
