@@ -967,10 +967,12 @@ class ServerArgs:
             help="DWDP weight transfer mode. "
             "'pull': receiver reads peer shards (default, zero cross-rank sync). "
             "'push': sender writes own shard to all peers (cross-rank WAR/RAW). "
-            "'ring': ring all-gather via store-and-forward push (highest ceiling, phase-sensitive).",
+            "'ring': ring all-gather via store-and-forward push (highest ceiling, phase-sensitive). "
+            "Default can be overridden with SGLANG_DWDP_TRANSFER_MODE (lets launch "
+            "scripts select the mode via environment without editing CLI flags).",
             choices=("pull", "push", "ring"),
         ),
-    ] = "pull"
+    ] = os.environ.get("SGLANG_DWDP_TRANSFER_MODE", "pull")
     enable_prefill_cp: A[
         bool,
         "Enable context parallelism for the prefill phase. Select the layout with --cp-strategy.",

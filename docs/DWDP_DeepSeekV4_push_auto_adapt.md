@@ -116,3 +116,17 @@ lane 至多停在门口（per-peer lane 互不干扰）。
 **验证.** `--asym` 集成测试即为该场景的最小重现（rank1..3 主线程完全
 阻塞，rank0 收满全部代数）；真实 server 场景由 smoke + 突发稳定性回归
 覆盖。
+
+---
+
+## R1-4 — `SGLANG_DWDP_TRANSFER_MODE` 环境变量默认值（工程配套）
+
+**动机.** 性能验证 agent 的 sweep 脚本以环境变量为配置面（如
+`SGLANG_DWDP_PUSH_NOSPIN`），但 transfer mode 只有 `--dwdp-transfer-mode`
+CLI 参数，脚本切 push 模式需要改命令行。
+
+**修复 + 相关代码（`server_args.py`）.** `dwdp_transfer_mode` 的默认值改为
+`os.environ.get("SGLANG_DWDP_TRANSFER_MODE", "pull")`：显式 CLI 参数优先级
+不变，未给 CLI 参数时取环境变量，双方都未给时仍为 `pull`（默认行为不变）。
+启动 push+nospin 的推荐环境组合：
+`SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`。
