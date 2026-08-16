@@ -215,3 +215,48 @@ warmup 期间 rank0 cons=0、对端跑到 387 代（此前必死点）——对�
 
 运行方法（perf agent 用）：`run_gpt_dwdp.sh` 原命令 + 环境变量
 `SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`。
+
+---
+
+## R2-1 — 加深 push runway（默认 2→4，depth 3→5）填满拷贝流水，抬升 NVLink 占用
+
+**现象 / 差距.** R1 正式带宽 gate（workdir `2f0038d7`，45×1s valid+stable）四卡
+各 TX≈RX≈**385.4 GB/s**、聚合 1541.7 GB/s、链路占用 **40.3%**。fabric、端口方向池
+（~770/dir）、all2all-push microbench（~577/dir）都远在其上——**不是被物理打满，是
+被喂不满**。gate 判据要求每卡 TX、RX 均 **≥600 GB/s**（双向、逐卡，非聚合），R1 差
+一大截。
+
+**根因.** R1 sender 心跳（`logs/server_push_r1_proc.log` 尾部）显示稳态
+`next_gen == cons + war_gap`：以 runway=2、depth=3，sender 只把约 2 代拷贝预下发到
+device lane 上，其余全靠 host demand loop 现算现发。每层的 WAR/admit 门都读接收方在
+device 上写的 `cons` 单调字（compute stream 写，无 host 往返），本可让 copy engine
+以计算速度连续释放；但 host 侧的重填要经过「poll cons 镜像（DtoH async）→ 判 WAR →
+`cuMemcpyDtoDAsync` 下发」这条链，一旦它赶不上 copy engine 抽干那 2 代排队工作，lane
+stream 就在层中途见底、线路空转。全 mesh 下四卡互为 3 收 3 发，任一卡的空档都会让对端
+admit 门等待，空转互相放大 → 稳态只有 40% 占用。`submit_avg≈155–162 GB/s`/rank（提交
+速率，非线路速率）也印证 host 提交侧是节流点。
+
+**修复 + 相关代码.** 把 `push_runway()` 默认 2→4（`ipc_events.py`），
+`SGLANG_DWDP_PUSH_NOSPIN=1` 时 depth = runway+1 = 5（`dwdp_manager.py:108`
+`num_slots=(push_runway()+1)`，日志 `runway=4 -> 5 receive buffer slots`）。更深的
+runway 让更多**device 门控**的拷贝始终排在 lane 上，copy engine 按门（读 device 上的
+`cons` 字）自行以计算速度释放，不再等 host 重填循环——**隐藏延迟、不增字节，逐字节
+搬运内容与协议不变**。depth 5 比 depth 3 多 2 个接收槽（本 43 层模型每槽约 4.5 GB，
++~9 GB/卡），仍在 R1 实测 ~32.4 GB/卡（`available_gpu_mem=32.38 GB`）的 KV 后余量内。
+改动只落在 `SGLANG_DWDP_PUSH_NOSPIN=1` 门控内（default/pull/ring/semaphore 路径按
+`push_nospin` 分支恒取 2 槽，逐字节不变）；两条不变量保持：接收方仍无独立线程
+（recv-stream 队列级 `cuStreamWaitValue` + 轻量 event），sender 仍是独立进程（demand
+clock 驱动，只是流水更深）。WAR gap 数随 depth 由 `_compute_war_gaps(num_steps, depth)`
+自动重算，无需改协议。
+
+**定位手段.** ① R1 心跳日志尾部 `next_gen`−`cons` 恒为 war_gap，且 `submit_avg` 稳在
+~158 GB/s « 线路 385 GB/s，说明瓶颈在「预下发深度 / host 重填」而非 copy engine 本身；
+② 对照 `DWDP_NVLink带宽天花板实验.md` 的天花板表（40.3% « all2all-push 60% « 端口池
+80%）确认线路有余量；③ depth 由 runway 唯一决定（`dwdp_manager.py`
+`num_slots=push_runway()+1`），故只调一个默认值即可加深流水，可用
+`SGLANG_DWDP_PUSH_RUNWAY` 再扫。
+
+> 本轮属探索性带宽调优（非 bug 修复）：把「加深流水」作为 R2 第一杠杆先验证方向，
+> 待 Orchestrator 性能 A/B 回报后按 skill「三、5」定基线（好→在其上继续；不好→
+> 备份分支留档后回退再试其它杠杆，如放宽 sender 节流 `_ENQUEUE_LIMIT`/`_IDLE_SLEEP_S`
+> 或多拷贝流）。

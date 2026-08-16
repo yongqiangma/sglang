@@ -93,15 +93,29 @@ def push_nospin_enabled() -> bool:
 
 
 def push_runway() -> int:
-    """Sender runway for the no-spin push path (SGLANG_DWDP_PUSH_RUNWAY, default 2).
+    """Sender runway for the no-spin push path (SGLANG_DWDP_PUSH_RUNWAY, default 4).
 
     A sender may run at most `runway` generations ahead of a receiver's consume
     clock, so each receiver keeps depth = runway + 1 physical buffer slots (the
     generation being computed + runway in flight). RUNWAY=1 gives depth 2 — the
     same memory footprint as the default double buffer, but a shallower pipeline.
     Only read when push_nospin_enabled(); the default path always uses 2 slots.
+
+    Default raised 2 -> 4 (depth 3 -> 5) for R2 NVLink-bandwidth tuning: at
+    runway=2 the R1 steady state sat at next_gen == cons + war_gap (sender fully
+    caught up to its WAR ceiling with only ~2 generations pre-enqueued on the
+    device lane), so whenever the host sender's demand-clock poll / cons-mirror
+    DtoH could not re-enqueue generation cons+war_gap+1 before the copy engine
+    drained the queued work, the lane stream ran dry mid-layer and the wire
+    idled -> ~40% link occupancy (385 GB/s vs the ~577 all2all-push microbench
+    ceiling). A deeper runway keeps more device-gated copies queued so the copy
+    engine releases them at compute speed (each gate reads the on-device cons
+    word the compute stream writes, no host round-trip) instead of waiting on
+    the host refill loop; it hides latency, it does not add bytes. Depth 5 costs
+    +2 receive-buffer slots (~+9 GB/GPU, comfortably within the ~32 GB post-KV
+    headroom on this box). Override with SGLANG_DWDP_PUSH_RUNWAY.
     """
-    return max(1, int(os.environ.get("SGLANG_DWDP_PUSH_RUNWAY", "2")))
+    return max(1, int(os.environ.get("SGLANG_DWDP_PUSH_RUNWAY", "4")))
 
 
 def _check(r, label: str):
