@@ -526,3 +526,61 @@ NOSPIN=0 与非 DWDP 逐字不变。
 变量：`SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`（可选
 `SGLANG_DWDP_SENDER_HB_S` 调心跳；`SGLANG_DWDP_SENDER_IN_THREAD=1` 回退旧
 线程版仅供调试，勿用于性能）。
+
+## 10. R2 — 加深 push runway 抬升 NVLink 占用（TES-28 第 2 轮，进行中）
+
+本轮（TES-28）目标：把稳态**逐卡** NVLink TX/RX 从 R1 的 ≈385 GB/s 拉到基础门槛
+**≥550 GB/s**（用户 2026-08-16 由 600 下调），核心是提升 push 通路对 NVLink 链路的
+占用率（R1 稳态仅 ~40%，属"欠驱动"而非物理带宽上限）。起始基线为 R1 交付点
+`a1e624712c`（R1 未过带宽 gate、无 ⭐记录点，故本轮从 R1 HEAD 出发继续优化，不回退）。
+逐条动机/根因/代码见 `docs/DWDP_DeepSeekV4_push_auto_adapt.md`（R2-1），此处只留结论。
+
+**提交链（基线 `a1e624712c` → 本轮 HEAD）.**
+- `908313a410` R2-1：**no-spin push runway 默认 2→4**（depth = runway+1，3→5 个接收
+  槽）。R1 稳态坐在 `next_gen == cons + war_gap`——runway=2 时每条 device lane 只预下发
+  ~2 代拷贝，host 需求循环（poll cons 镜像 → 判 WAR → `cuMemcpyDtoDAsync`）一旦赶不上
+  copy engine 抽干队列，lane 就在层中途见底、线路空转 → 40.3% 占用。加深 runway 让更多
+  **device 门控**的拷贝常驻 lane，copy engine 按 device 上的 `cons` 字自行以计算速度
+  释放，隐藏 host 重填延迟——**不增字节、逐字节搬运内容与协议不变**。改动只落在
+  `SGLANG_DWDP_PUSH_NOSPIN=1` 门控内（`ipc_events.py: push_runway()` 默认值；depth 由
+  `dwdp_manager.py num_slots=push_runway()+1` 唯一决定，WAR gap 随 depth 自动重算）；
+  default/pull/ring/semaphore 路径恒取 2 槽、逐字节不变。方案两要点保持：接收方无独立
+  线程（recv-stream 队列级 `cuStreamWaitValue`）、sender 仍是独立常驻进程（demand clock
+  解耦续料，只是流水更深）。depth 5 比 depth 3 多 2 槽（每槽约 4.5 GB，+~9 GB/卡），仍在
+  R1 实测 ~32.4 GB/卡 KV 后余量内。
+
+**验证（在 R2-1 HEAD `908313a410` 复跑）.**
+- 集成测试 `test_push_nospin_integration.py`（4 进程 × 4 卡，生产
+  `PushCounterSet`/`NospinLanes`）：runway=4 的 sym/asym/bw **全 PASS**，runway=2 回归
+  sym/asym **全 PASS**、无死锁（`logs/r2_integ_20260816_165049/all.log`，OVERALL_RC=0）。
+- **Phase 5 正确性门（PASS，整体语义判定）**：冻结仓（`GOLDEN_ROOT`，pull 模式 DWDP）
+  golden vs 被测 push+nospin（16 prompts × 256 tokens，SEED=42，贪心）。`compare.py`
+  首分歧原始判据（`max-first-div=8`）判 PASS=14 FAIL=2（idx3 firstdiv@7、idx13
+  firstdiv@4，`logs/dwdp_check_20260816_203806/compare.txt`）；经整体语义判定，两条
+  FAIL **均为良性 top-2 near-tie**、非掉专家：① 匹配前缀 `mean|Δlogp|` 仅 0.03/0.09（比
+  pull 自身跨请求抖动 ~0.08 还紧，比真·掉专家 ~1.25–1.38 小 15–40×）；② 分歧处两侧
+  argmax 概率相当（idx3 0.52/0.47、idx13 0.62/0.49），各取其一后**续写连贯、同题**
+  （合法 tool-call、同一 sympy 调试目标，push 分歧后 30-token 平均 logprob −0.21/−0.28，
+  非低置信乱码）；③ 同一 idx 在**独立启动间 PASS↔FAIL 翻转**（idx13 五次启动 firstdiv
+  =1/44/1/1/4，含 R1 基线），确定性路由 bug 不会这样抖。runway 深度只改拷贝调度/槽数，
+  落地字节不变，无法影响路由/专家选择。16 条无一命中掉专家早分歧签名。**结论：正确性
+  门通过。** 复现：`NUM_PROMPTS=1 MAX_TOKENS=256 SEED=42 bash dwdp_verify/run_golden_diff.sh`。
+- **简单 NVLink 带宽信号（skill §四.5，交性能 A/B 前的快速信号）**：R2-1 push+nospin
+  服务器（同下方运行方式）施加持续 decode 负载（256 并发、random-ids 1024/1024），warmup
+  90s 后 45×1s 稳态窗口用 `nvidia-smi` NVLink 数据计数器采样，valid+stable：四卡**逐卡
+  TX≈RX≈385.4 GB/s**、聚合 1541.6 GB/s、链路占用 **40.3%**（`logs/r2_verify_20260816_174715/`
+  `nvlink_bw.txt`）。**注意：本地快测 runway=4 仍 ≈385 GB/s，与 R1 基本持平——加深 runway
+  单一杠杆未显著抬升逐卡带宽，仍 < 550 门槛。** 该数字仅供参考，正式测量以性能验证 agent
+  的 `measure-nvlink-bandwidth` 为准。
+
+**运行方法（性能验证 agent 用，R2-1 最终形态）.** `run_gpt_dwdp.sh` 原命令 + 追加环境
+变量 `SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`（runway 已默认 4，无需
+显式设 `SGLANG_DWDP_PUSH_RUNWAY`；如需再扫可覆盖）；禁用旧线程版
+`SGLANG_DWDP_SENDER_IN_THREAD=1`。
+
+> 本轮属探索性带宽调优。加深 runway（R2-1）已验证方向但本地快测未达 550 门槛，等
+> Orchestrator 正式 A/B 回报后按 skill「三、5」定基线：数据不好则将 R2-1 checkout 成
+> 备份分支留档，回到好基线再试其它杠杆（放宽 sender 节流、多拷贝流/多 NVLink 通道并行
+> 推送、调快 demand-clock 心跳、排查残留串行 barrier 等）。
+
+
