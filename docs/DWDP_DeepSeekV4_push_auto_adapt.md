@@ -130,3 +130,88 @@ CLI 参数，脚本切 push 模式需要改命令行。
 不变，未给 CLI 参数时取环境变量，双方都未给时仍为 `pull`（默认行为不变）。
 启动 push+nospin 的推荐环境组合：
 `SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`。
+
+---
+
+## R1-5 — 真实服务器死锁：sender 从线程改为独立进程（完全解耦的最终形态）
+
+**现象.** R1-1..R1-4 集成测试全 PASS，但真实 tp4 服务器 2/2 必挂（一次
+warmup、一次 ~8 个 decode token 后），4 rank 全部 watchdog 300s SIGQUIT。
+heartbeat + `SIGUSR2` faulthandler 栈（`logs/server_push_r1_dump2.log`
+L2391-2876）定位：主线程停在 mid-forward 的驱动调用里，sender 线程停在
+CUDA 提交上，rank0 的 cons 镜像停在 0 而对端已喂到 next_gen=4——教科书式
+跨进程死锁环。
+
+**根因：context-quiesce 类驱动调用 + 同进程 sender 线程 = 跨 rank 死锁环.**
+任何"持 context 锁等待 context/device 静默"的驱动操作，在 mid-forward 发生
+时都会形成环：主线程持锁等静默 → 本 device 的 recv stream 停在等对端 push
+→ 对端的 push 要靠对端 sender 线程提交 → 对端 sender 线程被对端自己的
+静默操作挡住 → 环闭合，永不恢复。两个实锤触发点：
+1. **DeepGEMM 编译钩子里的 `torch.cuda.empty_cache()`**（cudaFree 语义），
+   含 `get_available_gpu_memory(empty_cache=True)` 的隐藏第二处调用。修复：
+   `compile_utils.py` 在 `push_nospin_enabled()` 时跳过两处（惰性 import +
+   ImportError 兜底）。修后对端从 0-3 代推进到 26-28 代——有效但不充分。
+2. **triton 首次 launch 的 `cuModuleLoad`/`_init_handles`**（模块加载会同步
+   context）。`CUDA_MODULE_LOADING=EAGER` 实测无效（`r1_eager.log` 冻结
+   签名与之前完全一致），说明该路径不受此环境变量控制，逐点绕过不可行。
+
+**修复：sender 搬进独立子进程（`push_sender_proc.py`）.** 这是"与本地
+forward 完全解耦"的唯一彻底形态——线程共享 context 锁，永远可能被 forward
+的任意驱动调用连坐；独立进程有自己的 CUDA context（`cuDevicePrimaryCtxRetain`），
+setup 之后不再加载模块/不再 free，parked lane 无害：
+- **子进程**（torch-free、sglang-free，`python push_sender_proc.py <ready_fd>`
+  + stdin pickle spec）：fabric 句柄导入对端 buffer 页（push 模式本就强制
+  fabric）与本 rank home shard 的 mnnvl 分配；cuIpc 打开对端计数控制块；
+  mmap 对端 /dev/shm cons 镜像；按 (allocation, offset) 重建拷贝计划为绝对
+  指针；逐 peer NON_BLOCKING stream，复刻 NospinLanes 的拉丁方 admit 门 +
+  WAR 门 + `cuMemcpyDtoDAsync` + done 写；demand 循环 + 心跳
+  （`[dwdp-sender-proc rN] hb ...`）+ 父进程死亡自检退出。
+- **父进程**（`weight_manager_push.py`）：`_build_sender_proc_spec()` 用
+  `cuMemExportToShareableHandle(h, FABRIC, 0)` 导出 src 句柄，
+  `src_off = layout.data_offset + s*expert_bytes`，
+  `dst_off = dst_tensor.data_ptr() - dst_slot_vas[(peer,slot)].va`，全部带
+  越界断言；`_spawn_sender_proc()` ready-fd 握手（120s 超时 fail-fast）；
+  `release()` terminate+wait。数据保留面：`transport.py` 保留
+  `all_page_handles`/`dst_page_size`/`dst_slot_vas`，`ipc_events.py` 保留
+  `_peer_ctrl_payloads`/`_peer_mirror_paths`。
+- **回退**：`SGLANG_DWDP_SENDER_IN_THREAD=1` 保留线程版（集成测试直接构造
+  `NospinLanes`/`NospinSenderThread`，协议参考实现不删）。
+  `_compute_war_gaps` 唯一权威副本移居 `push_sender_proc.py`，父进程 import。
+
+**验证.** `logs/server_push_r1_proc.log`：4 rank sender 进程全部握手成功；
+warmup 期间 rank0 cons=0、对端跑到 387 代（此前必死点）——对端 sender 仅
+降速到 next_gen=4 等待，无死锁，rank0 warmup 结束后追平到 387；
+`The server is fired up and ready to roll!`；单条 greedy 请求正常（仅 DP0
+忙时其 cons 独自跑到 ~874，空闲 rank 的 sender 进程持续按需喂它——方案的
+"忙 rank 由闲 rank 喂"实景成立）。golden diff 门禁见 §验证/R1 汇总。
+
+---
+
+## R1 验证汇总（最终 HEAD `000b85a6d0`，基线 `cfa7d99996`）
+
+按 skill「四、验证流程」逐项复跑（全部走 detach 脚本 + `*_DONE` 哨兵，
+避免长耗时前台调用触发 idle 超时 / turn 退出孤儿化）：
+
+1. **集成测试** `test_push_nospin_integration.py`：sym / asym / bw 全 PASS。
+2. **Smoke**：`SGLANG_DWDP_PUSH_NOSPIN=0` 默认路径无回归；`=1` 连贯文本
+   （completion_tokens=128）。
+3. **正确性门禁（golden diff，新判据）**：golden 从**冻结仓
+   `GOLDEN_ROOT`（HEAD `cfa7d99996`）pull 模式 DWDP 服务**采集（消除
+   DWDP-vs-非DWDP 的系统性 FP8 舍入差），16 prompts × 256 tokens、SEED=42、
+   贪心。被测 push+nospin 从 `ROOT` 起服，`DWDP_ATTACH=1` 复用同一服务器
+   `MODE=check`。**结果 PASS=16 FAIL=0**：16 条 firstdiv 全 ≥34（无一命中
+   `max-first-div=8` 的掉专家早分歧签名），rec15 与 golden 逐 token 完全一致。
+   ratio 偏低（0.13–1.0）+ `dlogp≤0.40` 是贪心把良性 FP8 翻转沿后缀放大的
+   预期现象，非正确性问题。产物：
+   `sglang_base/logs/dwdp_check_20260816_095110/compare.txt`；golden：
+   `sglang_base/logs/dwdp_golden_pull/capture_baseline.jsonl`。
+4. **稳定性**：本轮两次完整 golden 采集（各 16×256）+ smoke + NVLink 负载
+   期间服务器无 watchdog 超时、无 SIGQUIT，sender 子进程心跳持续
+   （`submit_avg≈175–190 GB/s`）。（burst 多并发压测留待需要时补充。）
+5. **简单 NVLink 带宽信号**（交性能 A/B 前）：32 并发持续 decode，warmup 后
+   30s 稳态窗口 `nvidia-smi nvlink -gt d` 采样：**aggTX≈aggRX≈1436 GB/s**，
+   四卡均衡（每卡 ≈359 GB/s）。
+6. **性能 A/B**：不自跑，返回 Orchestrator。
+
+运行方法（perf agent 用）：`run_gpt_dwdp.sh` 原命令 + 环境变量
+`SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`。

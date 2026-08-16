@@ -469,3 +469,60 @@ NOSPIN=0 与非 DWDP 逐字不变。
   1 后 2/3 在 burst 收尾挂（根因 2 暴露）；修复 1+2 后空闲 rank IDLE pass 崩溃
   （根因 3 暴露）；修复 1+2+3 后 **3/3 完整存活**（每次 20/20 轮 burst，含
   warmup 与收尾；`logs/nospin_hang_115947` attempt2/3、`logs/nospin_hang_122231`）。
+
+## 9. R1 — push 方案重实现：专用 recv stream + 常驻 sender（最终形态：独立进程）
+
+本轮（TES-26 第 1 轮）按方案两要点重实现 push 传输，`SGLANG_DWDP_PUSH_NOSPIN=1`
+门控。本轮起始基线为 main `cfa7d99996`（与 golden 冻结仓 HEAD 一致；用户 reset
+后重建，此前的旧提交链备份在 `temp1` 分支）。逐条改动的动机/根因/代码细节见
+`docs/DWDP_DeepSeekV4_push_auto_adapt.md`（R1-1..R1-5），此处只留结论。
+
+**提交链（基线 `cfa7d99996` → 本轮 HEAD）.**
+- `90cf772d6d` 前置：no-spin push 重设计（sender 线程 + 单调计数器 + runway 环）。
+- `75cd60eca5` 前置：设备门控 lanes + DP lockstep（FIX 8 形态，后被 R1-3 移除
+  lockstep 部分）。
+- `6cabdff107` R1-1：接收侧 RAW 等待全部移到专用 recv stream（compute stream
+  只等一个 event，永不直接 park 在对端进度上；空闲 rank 零等待）。
+- `f78a54e7e0` R1-2：常驻 demand-clocked sender + host 可见 cons 镜像
+  （/dev/shm + `cuMemHostRegister`；对端 `publish_consume` 后 host 侧平读）。
+- `564a6e2c47` R1-3：删除 FIX 8 的 DP lockstep（常驻 sender 使"忙 rank 由闲
+  rank 喂"天然成立，调度器不再互相等）。
+- `39ca46f341` R1-4：`SGLANG_DWDP_TRANSFER_MODE` 环境变量默认值（sweep 脚本
+  免改命令行）。
+- `2aab215701` R1-5a：DeepGEMM 编译钩子在 nospin 下跳过 `empty_cache`
+  （真实服务器死锁根因 1）。
+- `000b85a6d0` R1-5b：**sender 从线程改为独立子进程** `push_sender_proc.py`
+  （自有 CUDA context；fabric/cuIpc/mmap 三通道重建资源；与本地 forward 在
+  OS 进程级别完全解耦）。根因：mid-forward 的 context-quiesce 驱动调用
+  （cudaFree、triton 首启 `cuModuleLoad`）与同进程 sender 线程形成跨 rank
+  死锁环；`CUDA_MODULE_LOADING=EAGER` 实测无效。
+
+**验证（本轮重建后在最终 HEAD 复跑）.**
+- 集成测试 `test_push_nospin_integration.py`（4 进程 × 4 卡，生产
+  `PushCounterSet`/`NospinLanes`/`NospinSenderThread`）：sym/asym/bw 全 PASS。
+- 真实服务器（tp4 dwdp4 push nospin）：此前 2/2 必死的 warmup 点顺利通过
+  （rank0 cons=0 时对端 sender 进程降速等待，rank0 warmup 完追平），
+  `fired up and ready to roll`；"忙 rank 由闲 rank 喂"实景成立。
+- **golden 门禁（新判据，per skill 更新）**：golden 基线改为**冻结仓
+  （`GOLDEN_ROOT`，HEAD `cfa7d99996`）pull 模式 DWDP 服务**采集（此前用非
+  DWDP 服务器采 golden，DWDP-vs-非DWDP 存在系统性 FP8 舍入差异，会造成
+  边缘首 token 翻转被误判"掉专家"）。golden 位于
+  `sglang_base/logs/dwdp_golden_pull/capture_baseline.jsonl`（16 prompts ×
+  256 tokens，SEED=42，贪心）。判定结果：**PASS=16 FAIL=0**（`compare.py`
+  首分歧判据 `max-first-div=8`：16 条记录 firstdiv 全部 ≥34（多数在
+  40–160），无一命中"掉专家"早分歧签名；rec15 与 golden 逐 token 完全一致
+  firstdiv=identical）。match ratio 偏低（0.13–1.0）与 `dlogp≤0.40` 属贪心
+  解码把单个良性 FP8 舍入翻转沿后缀放大的预期现象，非正确性问题——判据以
+  首分歧位置为主，ratio/dlogp 仅作次级诊断。产物：
+  `sglang_base/logs/dwdp_check_20260816_095110/compare.txt`。
+  smoke：NOSPIN=0 无回归（连贯文本）、NOSPIN=1 连贯（completion_tokens=128）。
+- **简单 NVLink 带宽信号（skill §四.5，交性能 A/B 前的快速信号）**：本轮 push+
+  nospin 服务器施加持续并发 decode 负载（32 并发），warmup 后在 30s 稳态窗口用
+  `nvidia-smi nvlink -gt d` 累计数据计数器采样：**aggTX≈aggRX≈1436 GB/s**，
+  四卡均衡（每卡 TX≈RX≈359 GB/s）。仅作快速信号，正式吞吐/时延数字以
+  Orchestrator 的性能 A/B 为准。
+
+**运行方法（性能验证 agent 用）.** 在 `run_gpt_dwdp.sh` 原命令基础上仅加环境
+变量：`SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`（可选
+`SGLANG_DWDP_SENDER_HB_S` 调心跳；`SGLANG_DWDP_SENDER_IN_THREAD=1` 回退旧
+线程版仅供调试，勿用于性能）。
