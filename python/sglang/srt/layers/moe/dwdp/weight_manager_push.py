@@ -53,6 +53,7 @@ from cuda.bindings import driver as cuda
 from sglang.srt.layers.moe.dwdp.ipc_events import (
     IpcEventSet,
     PushCounterSet,
+    push_admit_enabled,
     _check,
 )
 from sglang.srt.layers.moe.dwdp.checksum_probe import (
@@ -110,6 +111,10 @@ class NospinLanes:
         self._max_gen = max_gen
 
         self._gaps = _compute_war_gaps(num_steps, depth)
+        # R3: default OFF -> senders write a receiver CONCURRENTLY (in-degree
+        # N-1), the natural all2all-push pattern (~577 GB/s/dir). ON restores
+        # the serialized Latin-square ordering. See push_admit_enabled().
+        self._admit = push_admit_enabled()
         device = torch.device("cuda", device_id)
         self._order = [
             (dwdp_rank + k) % dwdp_size for k in range(1, dwdp_size)
@@ -131,14 +136,17 @@ class NospinLanes:
         stream = self._streams[peer]
         # Admit gate (device): rotated Latin-square order at this receiver.
         # Phase of sender q at receiver p is (p-q)%N; senders with a smaller
-        # phase must land generation g first, larger phases g-1.
-        my_phase = (peer - self._dwdp_rank) % self._dwdp_size
-        for q in range(self._dwdp_size):
-            if q == peer or q == self._dwdp_rank:
-                continue
-            q_phase = (peer - q) % self._dwdp_size
-            need = gen if q_phase < my_phase else gen - 1
-            self._counters.wait_peer_done(peer, q, need, stream)
+        # phase must land generation g first, larger phases g-1. R3: OFF by
+        # default so all senders write the receiver concurrently (in-degree
+        # N-1); the RAW gate + per-sender WAR gate keep it correct regardless.
+        if self._admit:
+            my_phase = (peer - self._dwdp_rank) % self._dwdp_size
+            for q in range(self._dwdp_size):
+                if q == peer or q == self._dwdp_rank:
+                    continue
+                q_phase = (peer - q) % self._dwdp_size
+                need = gen if q_phase < my_phase else gen - 1
+                self._counters.wait_peer_done(peer, q, need, stream)
         # WAR gate (device): the receiver consumed enough to free the slot.
         self._counters.war_guard(peer, self._war_threshold(gen), stream)
         self._enqueue_payload(peer, gen, stream)
@@ -671,6 +679,11 @@ class DWDPWeightManagerPush:
             "num_steps": len(self._moe_layer_indices),
             "hb_s": float(os.environ.get("SGLANG_DWDP_SENDER_HB_S", "10")),
             "parent_pid": os.getpid(),
+            # R3: admit ordering OFF by default -> senders write a receiver
+            # concurrently (see ipc_events.push_admit_enabled). Passed in the
+            # spec because the child is sglang-import-free (cannot import the
+            # helper, which pulls in torch).
+            "admit": push_admit_enabled(),
             "page_size": tr.dst_page_size,
             "granularity": wb._granularity,
             "peer_slot_pages": peer_slot_pages,

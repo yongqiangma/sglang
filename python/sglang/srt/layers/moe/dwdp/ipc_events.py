@@ -114,8 +114,48 @@ def push_runway() -> int:
     the host refill loop; it hides latency, it does not add bytes. Depth 5 costs
     +2 receive-buffer slots (~+9 GB/GPU, comfortably within the ~32 GB post-KV
     headroom on this box). Override with SGLANG_DWDP_PUSH_RUNWAY.
+
+    R3 note: deeper runway alone did NOT lift bandwidth (R2 == R1 == 385 GB/s);
+    the real underdrive was the per-receiver admit serialization, see
+    push_admit_enabled(). Runway kept at 4.
     """
     return max(1, int(os.environ.get("SGLANG_DWDP_PUSH_RUNWAY", "4")))
+
+
+def push_admit_enabled() -> bool:
+    """Latin-square admit ordering between senders (SGLANG_DWDP_PUSH_ADMIT).
+
+    DEFAULT OFF (R3). When on, each sender's lane, before writing generation g
+    to a receiver, waits (cuStreamWaitValue32 on the other senders' done words
+    at that receiver) for the rotated-phase predecessors to land — enforcing
+    in-degree <= 1 per receiver, so the N-1 senders feeding one receiver write
+    STRICTLY SEQUENTIALLY, one phase-round at a time.
+
+    That serialization is what pinned the no-spin push path at ~385 GB/s / 40%
+    link occupancy (R1 and R2 alike): a receiver's Rx port sees only one sender
+    at a time, with a device round-trip bubble between phase-rounds while the
+    next sender waits on the predecessor's done counter -> ~half duty cycle
+    (385 ~= 770/2). The all2all-push microbench, with ALL senders writing a
+    receiver concurrently (in-degree = N-1), reaches ~577 GB/s/dir (see
+    docs/DWDP_NVLink带宽天花板实验.md §3.3) — above the 550 gate.
+
+    Turning admit OFF is correctness-safe: each sender writes a DISJOINT expert
+    range of the slot (no write-write overlap), the receiver's RAW gate
+    (wait_all_landed) still blocks compute until EVERY sender's done[s] >= gen,
+    and the per-sender WAR gate (war_guard, identical cons clock + gap array
+    across senders) still prevents any sender from overwriting a slot the
+    receiver has not consumed. No two senders ever write incompatible
+    generations to the same slot, with or without the admit ordering. Removing
+    it only drops cross-sender device waits (fewer sync points, no serialization
+    bubble); it cannot introduce a deadlock the WAR/RAW loop did not already
+    have. Set SGLANG_DWDP_PUSH_ADMIT=1 to restore the serialized ordering
+    (debug / fallback). Only read on the no-spin push path.
+    """
+    return os.environ.get("SGLANG_DWDP_PUSH_ADMIT", "0").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def _check(r, label: str):

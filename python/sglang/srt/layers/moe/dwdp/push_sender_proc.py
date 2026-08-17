@@ -92,6 +92,12 @@ def sender_main(spec: dict, ready_fd: int = -1) -> None:
     dev = spec["device_id"]
     num_steps = spec["num_steps"]
     gaps = _compute_war_gaps(num_steps, spec["depth"])
+    # R3: admit ordering between senders. Default OFF -> all senders write a
+    # receiver concurrently (in-degree N-1, the natural all2all-push pattern).
+    # Correctness holds without it: disjoint per-sender expert ranges, the
+    # receiver's RAW gate still waits every sender's done>=gen, the per-sender
+    # WAR gate still blocks slot reuse. See ipc_events.push_admit_enabled().
+    admit = spec.get("admit", False)
     page_size = spec["page_size"]
     gran = spec["granularity"]
     parent_pid = spec["parent_pid"]
@@ -222,18 +228,21 @@ def sender_main(spec: dict, ready_fd: int = -1) -> None:
     def _enqueue_gen(peer: int, gen: int) -> int:
         stream = streams[peer]
         # Admit gate (device): rotated Latin-square order at this receiver.
-        my_phase = (peer - rank) % size
-        for q in range(size):
-            if q == peer or q == rank:
-                continue
-            need = gen if (peer - q) % size < my_phase else gen - 1
-            if need > 0:
-                _check(
-                    cuda.cuStreamWaitValue32(
-                        stream, peer_ctrl[peer] + _done_offset(q), need, WAIT_GEQ
-                    ),
-                    "admit wait",
-                )
+        # R3: OFF by default so all senders write the receiver concurrently
+        # (in-degree N-1); RAW gate + per-sender WAR gate keep it correct.
+        if admit:
+            my_phase = (peer - rank) % size
+            for q in range(size):
+                if q == peer or q == rank:
+                    continue
+                need = gen if (peer - q) % size < my_phase else gen - 1
+                if need > 0:
+                    _check(
+                        cuda.cuStreamWaitValue32(
+                            stream, peer_ctrl[peer] + _done_offset(q), need, WAIT_GEQ
+                        ),
+                        "admit wait",
+                    )
         # WAR gate (device backstop; host pacing pre-satisfies it).
         thr = _war_threshold(gen)
         if thr > 0:
