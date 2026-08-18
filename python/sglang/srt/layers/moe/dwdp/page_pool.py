@@ -84,6 +84,10 @@ class PagePool:
     def shareable(self) -> bool:
         return self._shareable
 
+    @property
+    def num_slots(self) -> int:
+        return len(self._slot_pages)
+
     def num_pages(self, slot: int) -> int:
         return self._slot_pages[slot]
 
@@ -124,16 +128,17 @@ class PagePool:
         for handles in self._page_handles:
             for h in handles:
                 release_handle(h)
-        self._page_handles = [[], []]
+        self._page_handles = []
 
 
 def compute_slot_sizes(
     layouts: Dict[int, Dict[str, PageAlignedLayout]],  # noqa: F821
     buffer_slot_assignments: Dict[int, int],
+    num_slots: int = 2,
 ) -> List[int]:
-    slot_sizes = [0, 0]
+    slot_sizes = [0] * num_slots
     for layer_idx, weight_layouts in layouts.items():
-        slot = buffer_slot_assignments.get(layer_idx, layer_idx % 2)
+        slot = buffer_slot_assignments.get(layer_idx, layer_idx % num_slots)
         total = sum(lo.pre_size + lo.post_size for lo in weight_layouts.values())
         slot_sizes[slot] = max(slot_sizes[slot], total)
     return slot_sizes

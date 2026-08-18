@@ -328,7 +328,12 @@ def prepare_mlp_sync_batch_raw(
 
     # Decide whether to emit idle batch
     if skip_all_gather:
-        # Skip idle batch when attn-dp=1 (and always under DWDP: ranks run independently)
+        # Skip idle batch when attn-dp=1. Under DWDP ranks run independently:
+        # the event path's CUDA events are level-triggered (an idle rank's
+        # stale consume events keep senders unblocked), and the no-spin push
+        # path's persistent sender threads follow each peer's cons demand
+        # clock regardless of the local forward — an idle rank keeps feeding
+        # its busy peers without running IDLE passes (no DP lockstep needed).
         need_idle_batch = not dwdp and dp_size > 1
     else:
         need_idle_batch = max(mlp_sync_info.global_num_tokens) > 0

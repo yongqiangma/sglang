@@ -37,6 +37,7 @@ class WeightBuffer:
         local_end: int,
         dwdp_size: int,
         device_id: int,
+        num_slots: int = 2,
     ):
         self._layer_weight_specs = layer_weight_specs
         self._handles = handles
@@ -44,6 +45,7 @@ class WeightBuffer:
         self._local_end = local_end
         self._dwdp_size = dwdp_size
         self._device_id = device_id
+        self._num_slots = num_slots
         self._granularity = get_allocation_granularity(device_id)
         self._pool_page_size = PagePool.DEFAULT_PAGE_SIZE_MULTIPLIER * self._granularity
         self._page_pool: Optional[PagePool] = None
@@ -71,9 +73,16 @@ class WeightBuffer:
         dwdp_size: int,
         device_id: int,
         shareable: bool = False,
+        num_slots: int = 2,
     ) -> WeightBuffer:
         buf = cls(
-            layer_weight_specs, handles, local_start, local_end, dwdp_size, device_id
+            layer_weight_specs,
+            handles,
+            local_start,
+            local_end,
+            dwdp_size,
+            device_id,
+            num_slots=num_slots,
         )
         for li, ws in layer_weight_specs.items():
             buf._layouts[li] = {}
@@ -89,7 +98,7 @@ class WeightBuffer:
                 )
 
         assignments = {li: buf.buffer_index_for_layer(li) for li in layer_weight_specs}
-        slot_sizes = compute_slot_sizes(buf._layouts, assignments)
+        slot_sizes = compute_slot_sizes(buf._layouts, assignments, num_slots=num_slots)
         buf._page_pool = PagePool.create(
             slot_sizes, device_id, page_size=buf._pool_page_size, shareable=shareable
         )
@@ -240,10 +249,16 @@ class WeightBuffer:
     def weight_names(self, layer_idx: int) -> List[str]:
         return list(self._layer_weight_specs[layer_idx].keys())
 
+    @property
+    def num_slots(self) -> int:
+        """Number of physical buffer slots (2 = classic double buffer; the no-spin
+        push path uses runway + 1 so senders can run ahead of the consume clock)."""
+        return self._num_slots
+
     def buffer_index_for_layer(self, layer_idx: int) -> int:
         if layer_idx in self._moe_layer_indices:
-            return self._moe_layer_indices.index(layer_idx) % 2
-        return layer_idx % 2
+            return self._moe_layer_indices.index(layer_idx) % self._num_slots
+        return layer_idx % self._num_slots
 
     def release(self) -> None:
         if self._released:

@@ -117,6 +117,13 @@ class DWDPTransport:
         self._dst_imported_handles: List[int] = []
         self._dst_va_regions: List[Tuple[int, int]] = []
         self._transfer_mode: str = "pull"
+        # Retained for the no-spin sender PROCESS (weight_manager_push spawns
+        # it with a spec built from these): every rank's per-slot fabric page
+        # handle bytes, the pool page size, and MY view's base VA per
+        # (peer, slot) so plan pointers can be rebased into the child context.
+        self._all_page_handles: Optional[List] = None
+        self._dst_page_size: int = 0
+        self._dst_slot_vas: Dict[Tuple[int, int], Tuple[int, int]] = {}
 
     @classmethod
     def create(
@@ -252,6 +259,21 @@ class DWDPTransport:
         return self._dst_write_views
 
     @property
+    def all_page_handles(self) -> Optional[List]:
+        """Per-rank per-slot fabric page handle bytes gathered in
+        export_and_import_dst_buffers (push/ring only)."""
+        return self._all_page_handles
+
+    @property
+    def dst_page_size(self) -> int:
+        return self._dst_page_size
+
+    @property
+    def dst_slot_vas(self) -> Dict[Tuple[int, int], Tuple[int, int]]:
+        """(peer_rank, slot) -> (my base VA of the imported mapping, size)."""
+        return self._dst_slot_vas
+
+    @property
     def ring_send_views(
         self,
     ) -> Dict[Tuple[int, int, str], List[Tuple[torch.Tensor, int, int]]]:
@@ -336,10 +358,11 @@ class DWDPTransport:
         # (all_ranks_ok) regardless of list length, so a single call keeps the
         # collective count symmetric across ranks even when slot page counts
         # differ (pre/post regions round up to a page independently per rank).
-        slot_page_counts = [page_pool.num_pages(slot) for slot in range(2)]
+        num_slots = page_pool.num_slots
+        slot_page_counts = [page_pool.num_pages(slot) for slot in range(num_slots)]
         flat_handles = [
             page_pool.page_handle(slot, pi)
-            for slot in range(2)
+            for slot in range(num_slots)
             for pi in range(slot_page_counts[slot])
         ]
         flat_fb, _, use_fabric = export_shareable_handles(flat_handles, cpu_group, rank)
@@ -355,7 +378,7 @@ class DWDPTransport:
             )
         my_page_handles_bytes = []
         cursor = 0
-        for slot in range(2):
+        for slot in range(num_slots):
             n = slot_page_counts[slot]
             my_page_handles_bytes.append(list(flat_fb[cursor : cursor + n]))
             cursor += n
@@ -382,6 +405,8 @@ class DWDPTransport:
         # All-gather
         all_page_handles = [None] * layout.dwdp_size
         dist.all_gather_object(all_page_handles, my_page_handles_bytes, group=cpu_group)
+        self._all_page_handles = all_page_handles
+        self._dst_page_size = page_size
 
         all_layout = [None] * layout.dwdp_size
         dist.all_gather_object(all_layout, my_layout_info, group=cpu_group)
@@ -450,7 +475,7 @@ class DWDPTransport:
         """
         # Import and map each slot's pages into contiguous VA
         imported_slot_vas = []  # [(va_base, total_size), ...]
-        for slot in range(2):
+        for slot in range(len(peer_page_handles)):
             page_handle_bytes_list = peer_page_handles[slot]
             num_pages = len(page_handle_bytes_list)
             if num_pages == 0:
@@ -460,6 +485,7 @@ class DWDPTransport:
             total_size = num_pages * page_size
             va = reserve_va(total_size, granularity)
             self._dst_va_regions.append((va, total_size))
+            self._dst_slot_vas[(peer_rank, slot)] = (va, total_size)
 
             for pi, fb in enumerate(page_handle_bytes_list):
                 if fb is None:

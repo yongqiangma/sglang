@@ -19,7 +19,12 @@ from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 from sglang.srt.layers.moe.dwdp.weight_manager import DWDPWeightManager
 from sglang.srt.layers.moe.dwdp.weight_manager_push import DWDPWeightManagerPush
 from sglang.srt.layers.moe.dwdp.weight_manager_ring import DWDPWeightManagerRing
-from sglang.srt.layers.moe.dwdp.ipc_events import IpcEventSet
+from sglang.srt.layers.moe.dwdp.ipc_events import (
+    IpcEventSet,
+    push_nospin_debug_enabled,
+    push_nospin_enabled,
+    push_runway,
+)
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.runtime_context import get_parallel
 
@@ -36,6 +41,13 @@ _EXPERT_WEIGHT_NAMES = (
 
 class DwdpManager:
     def __init__(self, server_args: ServerArgs):
+        if push_nospin_debug_enabled():
+            # Debug-only: SIGUSR1 dumps every thread's Python stack without
+            # killing the process (py-spy needs ptrace, unavailable here).
+            import faulthandler
+            import signal
+
+            faulthandler.register(signal.SIGUSR1, all_threads=True, chain=True)
         self.dwdp_size = server_args.dwdp_size
         self.dwdp_rank = get_parallel().tp_rank
         self.device_id = torch.cuda.current_device()
@@ -89,6 +101,16 @@ class DwdpManager:
         )
 
         mode = self._transfer_mode
+        # No-spin push runs the sender up to `runway` generations ahead of the
+        # consume clock, so the receive ring needs runway + 1 physical slots.
+        # All other paths keep the classic 2-slot double buffer (unchanged).
+        push_nospin = mode == "push" and push_nospin_enabled()
+        num_slots = (push_runway() + 1) if push_nospin else 2
+        if push_nospin:
+            logger.info(
+                f"DWDP push no-spin: runway={push_runway()} -> "
+                f"{num_slots} receive buffer slots"
+            )
         group = get_parallel().tp_group
         transport = DWDPTransport.create(
             layer_weight_specs=layer_weight_specs,
@@ -108,6 +130,7 @@ class DwdpManager:
             dwdp_size=self.dwdp_size,
             device_id=self.device_id,
             shareable=shareable,
+            num_slots=num_slots,
         )
 
         self._fill_edge_bytes(weight_buffer, transport.peer_views)
@@ -136,7 +159,7 @@ class DwdpManager:
                 dwdp_rank=self.dwdp_rank,
                 dwdp_size=self.dwdp_size,
                 mode="push",
-                num_buffers=2,
+                num_buffers=num_slots,
                 group=group,
             )
             self._weight_manager = DWDPWeightManagerPush(

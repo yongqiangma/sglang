@@ -166,6 +166,23 @@ def _compile_deep_gemm_one_type_all(
     # Symmetric memory allocation performs a collective operation across all the GPUs.
     # Temporary disable symmetric memory during compilation since it only runs on the first rank.
     saved_context = disable_symmetric_memory_context()
+
+    # DWDP no-spin push: torch.cuda.empty_cache() (cudaFree) holds the driver
+    # lock while waiting for the WHOLE device to go idle. This hook fires
+    # lazily MID-FORWARD, when the compute/recv streams are parked on
+    # cross-rank pushes whose submission needs this process's DWDP sender
+    # thread — which then blocks on the very lock cudaFree holds. With every
+    # rank doing this concurrently the processes deadlock on each other
+    # (scheduler watchdog timeouts; docs/DWDP_DeepSeekV4_push_auto_adapt.md).
+    # Skip the cache trims; the warmup buffers stay in torch's caching
+    # allocator and are reused.
+    try:
+        from sglang.srt.layers.moe.dwdp.ipc_events import push_nospin_enabled
+
+        _skip_empty_cache = push_nospin_enabled()
+    except ImportError:
+        _skip_empty_cache = False
+
     try:
         if kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG:
             m_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
@@ -175,7 +192,9 @@ def _compile_deep_gemm_one_type_all(
             m_list = sorted(list(set(m for m in m_list if m % m_alignment == 0)))
 
         # Here the precompilation is only run on the first rank, so gpu_id should be 0
-        memory_budget = get_available_gpu_memory(device="cuda", gpu_id=0)
+        memory_budget = get_available_gpu_memory(
+            device="cuda", gpu_id=0, empty_cache=not _skip_empty_cache
+        )
 
         # If the memory budget is less memory requirement, we need to reduce max_m to avoid out of memory, which might further cause hanging during warmup
         max_m = max(m_list)
@@ -221,7 +240,8 @@ def _compile_deep_gemm_one_type_all(
         # clean up input buffers
         torch.cuda.current_stream().synchronize()
         del executor
-        torch.cuda.empty_cache()
+        if not _skip_empty_cache:
+            torch.cuda.empty_cache()
     finally:
         # Restore symmetric memory context
         restore_symmetric_memory_context(saved_context)

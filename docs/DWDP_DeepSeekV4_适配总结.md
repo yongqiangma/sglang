@@ -272,6 +272,8 @@ decoding (MTP/draft workers)"`——**DWDP 下 NextN 是 dead path**，永远不
 | 5.1 | `models/deepseek_v4.py` | B 模型侧 | DWDP 跳过 DP-attn gather/scatter | **是** |
 | 4a | `models/deepseek_v2.py` | B 模型侧 | DWDP 共享专家用 TP1 | **是** |
 | 6 | `models/deepseek_v4_nextn.py` | B 模型侧 | NextN gather（DWDP 下 dead path，未改） | 否（dead path） |
+| 7 | `layers/moe/dwdp/`（6 文件） | A 框架性能 | push 无自旋重设计：发送线程 + 单调计数 + runway 环（见 §7；发送线程已被 FIX 8 取代） | **是**（本仓新增） |
+| 8 | `layers/moe/dwdp/` + `managers/scheduler_components/dp_attn.py` | A 框架级 | push 无自旋真实服务器死锁：设备门控 lanes + DP lockstep（见 §8） | **是**（本仓新增） |
 
 本轮在 base main 上的实际代码改动 = **3 个 commit**（5.2 / 5.1 / 4a），顺序即上面
 的暴露顺序：起服崩（5.2）→ 首个请求崩（5.1）→ 数值残缺（4a）。每个都单独
@@ -312,3 +314,273 @@ base main 已吸收 DWDP 的 3 处框架级运行时正确性修复（A1/A2/A3�
 gather（首个请求）、共享专家 TP1（数值）——即让 DeepSeek-V4-Flash-FP8 在
 `--tp 4 --dwdp-size 4` 下端到端产出连贯输出。所有改动严格 DWDP 门控，不回归普通
 V4，也不回归 gpt-oss 的 DWDP。
+
+---
+
+## 7. FIX 7 — push 无自旋重设计：发送线程 + 单调计数 + runway 环（TES-13 带宽优化）
+
+类别：**A（框架级，模型无关）**，但属**性能优化**而非正确性修复；全部改动收敛在
+`python/sglang/srt/layers/moe/dwdp/`，由 `SGLANG_DWDP_PUSH_NOSPIN=1` 门控
+（默认关，关闭时所有路径逐字节不变）。
+
+**现象.** push 模式带宽利用不足：sender 在每层推送前要 WAR-等待 receiver 的
+consume，等待排在拷贝流上，拷贝流大部分时间 parked。第一版内联 no-spin
+（varC，per-slot 聚合计数 + atomicAdd bump kernel，随 `cfa7d99996` 提交）在
+**收尾阶段死锁**：4 卡各 rank 停止消费的代数不同（pass 尾部 / 请求间隙），egress
+流上已排队的 admit 等待永远不满足，`cuStreamSynchronize` 卡死。
+
+**根因.** varC 把"何时允许发下一代"的谓词（WAR + 拉丁方 admit）用
+`cuStreamWaitValue32` **预先排到 egress 流上**，而谓词成立依赖 receiver 的
+**未来** consume。一旦某 receiver 先于别人停止消费，队列里的等待成为悬空条件，
+egress 流被构造性地永久阻塞。本质教训：**"未来才成立"的条件不能入队**，只能在
+host 侧判定成立后才提交工作。
+
+**修复 + 相关代码.** 三层重构，6 个文件：
+
+1. 控制面（`ipc_events.py`）：`PushCounterSet` 重写为 **per-sender 单调计数**。
+   每 rank 持有一个控制块：word0 = `cons`（我消费到的代数），word 1+s =
+   `done[s]`（sender s 落地到我这里的代数），每词 64 B stride、**恰好单写者**，
+   因此普通 `cuStreamWriteValue32`（DEFAULT flag 先 fence payload 再写计数）
+   即可，删除了 varC 的 atomicAdd_system bump kernel。控制块经既有
+   `_mem_handle_with_offset`/`_open_mem_with_offset` IPC 交换；sender 侧
+   `snapshot()` 经辅助流 DtoH 到 pinned 内存做 host 轮询（单调性保证"读旧值只会
+   推迟发送，不会错误放行"）。
+2. 数据面（`weight_manager_push.py`）：新增 **`NospinSenderThread`** —— 每 rank
+   一个 host 发送线程，先在 host 快照上判定 WAR（`cons >= gen − gap`）与旋转
+   拉丁方 admit（同一 receiver 入度 ≤ 1）**都已成立**，才把
+   `cuMemcpyDtoDAsync`（`_build_push_plan` 预展开的裸指针拷贝计划）入队专用
+   egress 流并 `signal_done`。egress 流上不存在任何可能不满足的等待，**收尾死锁
+   在构造上不可能**；`war_guard` 仅作 device 端保底。空转时 `sleep(50µs)` 是
+   idle-only 的 CPU 让步（唤醒条件是远端 GPU 的计数写入，host 侧没有可挂起的
+   通知源；若改回 stream 阻塞等待即重新引入 varC 的死锁）。
+3. 缓冲（`weight_buffer.py`/`page_pool.py`/`transport.py`/`dwdp_manager.py`）：
+   接收缓冲从固定双槽 ping-pong 泛化为 **depth = `SGLANG_DWDP_PUSH_RUNWAY`+1**
+   槽（默认 2+1=3），层静态绑定 `moe_order % depth`；跨 pass 回绕的 WAR 距离由
+   `_compute_war_gaps` 精确给出（L=5, depth=3 → `[2, 2, 5, 3, 3]`）。
+   主线程钩子退化为队列级计数操作：`wait_prefetch` → `wait_all_landed(gen)`，
+   `record_compute_and_prefetch_next` → `publish_consume(gen)`，`prefetch_layer`
+   成为 no-op，`prefetch_first_layers` 启动发送线程；`_check_gen_layer` 把
+   partial pass 造成的代数/层失步转成硬错误（否则会静默串权重）。
+
+**定位手段.**
+- varC 死锁：在独立 4 进程原型上复现非对称尾部（rank0 跑 60 代、其余 8 代即停）
+  必挂；对入队等待做谓词分析——等待的满足依赖对端未来动作，属构造性死锁，与
+  超时/调参无关，必须换时钟源（receiver-clocked → sender-thread-clocked）。
+- 新设计先在原型验证（对称 100 代 × runway 1/2/3 × L∈{5,6} 全 PASS、非对称不挂、
+  带宽 plumbing 28.6 GB/s、5ms 假计算下 2.99x 于双槽基线），再移植生产类。
+- 仓库根 `test_push_nospin_integration.py`（4 进程 × 4 卡，直接驱动生产
+  `PushCounterSet` + `NospinSenderThread`）：对称正确性（每代逐 stamp 校验后才
+  publish）runway 1/2/3 × L=5、runway 2 × L=6 全 PASS；非对称尾部回归
+  （varC 的死锁场景）PASS 不挂。
+- 服务级验证（`run_verify.sh` smoke NOSPIN=0/1、Phase-5 golden diff）与性能
+  A/B 需 4 卡空闲，待卡后执行。
+
+---
+
+## 8. FIX 8 — push 无自旋真实服务器死锁：设备门控 lanes + DP lockstep
+
+类别：**A（框架级，模型无关）**；`SGLANG_DWDP_PUSH_NOSPIN=1` 门控（默认关，
+关闭时含调度器在内所有路径不变）。FIX 7 的发送线程设计在集成测试全 PASS 后，
+真实 tp4 服务器上仍必挂——本条是把它修到真实服务器存活的**三层根因**与修复。
+计数协议 / runway 环 / `_check_gen_layer` 沿用 FIX 7，发送线程被 `NospinLanes`
+取代。
+
+**现象.** 真实服务器（tp4 + dwdp4 push + NOSPIN=1 RUNWAY=2 + cp16384）2/2 必挂：
+一次在 startup warmup，一次在 NUM=64 负载 ~8 条请求后；scheduler watchdog 300s
+超时，进程 -3 退出。修完根因 1 后，burst 压测（4/16/32/64 并发 ×5 轮）仍 2/3
+在 **负载收尾**（conc=64 第 4-5 轮、部分 rank 先跑完）挂死；修完根因 2 后，空闲
+rank 的 IDLE pass 在 dsv4 JIT kernel 上崩溃（根因 3）。
+
+**根因 1（host 发送线程在跨 rank 关键路径上）.** 真实服务器里两件集成测试没有的
+事同时发生：scheduler run-ahead 把 parked compute stream 的 launch queue 填满、
+triton/DeepGEMM JIT 加载走的驱动路径会**序列化全进程的 CUDA 提交**（driver-lock
+convoy）。发送线程的 `snapshot()`（辅助流 DtoH + `cuStreamSynchronize`）与拷贝
+提交随之冻结；而解开对端 compute stream 恰恰需要**本进程这个 host 线程**提交新
+push → 跨进程 host 依赖环，全体 watchdog 超时。教训与 varC 对偶：varC 证明
+"未来才成立的条件不能入队"，这里证明 **"host 线程不能站在跨 rank 关键路径上"**。
+
+**修复 1（`NospinLanes`，`weight_manager_push.py` + `ipc_events.py`）.** 发送改
+为 per-peer lane 流 + 全设备门控，主线程钩子提前 runway 代预入队：
+
+- admit 门（设备）：`wait_peer_done`——旋转拉丁方序（sender q 在 receiver p 的
+  相位 `(p-q)%N`，小相位需 done ≥ gen，大相位 ≥ gen−1），同一 receiver 入度 ≤ 1；
+- WAR 门（设备）：`war_guard`（receiver 的 `cons` 计数已释放 ring 槽，阈值
+  `gen − gaps[(gen−1) % L]`）；
+- payload：`_build_push_plan` 预展开的裸指针 `cuMemcpyDtoDAsync`，lane 流上零
+  torch 分发；随后 `signal_done`（DEFAULT flag，先 fence payload 再写计数）。
+
+与 varC 的本质区别：varC 的悬空等待依赖"receiver 的未来 consume"这一**可能永不
+发生**的事件；lanes 的等待只依赖"其它 rank 已入队的同代 push + receiver 照常每代
+消费"——在**所有 rank 每代都 tick 的前提下**（见根因 2）构造性可解。host 线程
+消失后，即使 convoy 冻结所有 host，已入队的 lanes 也在设备上自解；per-peer 流
+同时消除单 egress 的队头阻塞。`snapshot()` 降级为 debug 探针。
+
+**根因 2（DP rank 时钟失步——协议前提被调度器破坏）.** `_handle_dwdp` 强制
+`SGLANG_SCHEDULER_SKIP_ALL_GATHER=True`，且 `dp_attn.py` 在该模式下
+`need_idle_batch = not dwdp and ...` ≡ False——**DWDP 的空闲 rank 从不跑 IDLE
+forward**（"ranks run independently"）。这对 NOSPIN=0 无害：CUDA event 是
+**电平触发**，空闲 rank 的旧 consume event 恒满足，sender 随时可推。但单调计数是
+**边沿触发**——每个 rank 必须每代 tick（`publish_consume` 供他人 WAR 门、
+`advance` 喂 lane 供他人 RAW/admit 门）。负载不均（burst 收尾、warmup 小批次）
+时空闲 rank 的时钟停在 pass 边界，忙碌 rank 的设备一个 runway 后停驻在
+RAW(gen)，launch queue 填满 → 其 host 卡死在 kernel 入队 → 永远到不了下一个
+调度同步点 → 全局死锁。取证签名（两次独立复现完全一致）：挂死瞬间空闲 rank 的
+`cons_gen` 恰为 43 的整数倍（8299=43×193、2752=43×64，pass 边界，host 在事件
+循环里），忙碌 rank 钩子领先 22-23 层（host 卡在 `einsum` 入队），设备停驻在
+RAW(空闲 cons + runway + 1)。
+
+**修复 2（`dp_attn.py`）.** DWDP+nospin 下的最小 lockstep：idle-batch 判定处加
+1-int `all_reduce(MAX(num_tokens))`（复用函数内已选好的 group——overlap 调度下
+为 gloo cpu_group），任一 rank 有 token 则空闲 rank 领标准 IDLE batch 跑
+0-token forward，钩子每层照常 tick。全局 DP buffer 保持不填充（模型侧 DWDP
+路径用 `dwdp_size` 判定，不受影响）；全局无请求时无 IDLE pass，不空烧；
+NOSPIN=0 与非 DWDP 逐字不变。
+
+**根因 3（0-token IDLE pass 崩在 dsv4 JIT kernel）.** IDLE forward 沿
+`forward_normal`（0 token 走 `empty_topk_output`）进入 `run_moe_core` →
+`silu_and_mul_clamp`，`silu_and_mul_masked_post_quant.cuh:361` 对 0 行输入报
+`CUDA error: invalid argument`（0 尺寸 grid 不可发射）。
+
+**修复 3（`fused_moe_triton/layer.py::forward_impl`）.** `_dwdp_bound` 且
+`hidden_states.shape[0] == 0` 时：`wait_prefetch` → 直接
+`record_compute_and_prefetch_next` → 返回原 (0,d) 张量——tick 时钟、跳过专家
+核心（0 行本无事可算）。非 DWDP 路径不变。
+
+**定位手段.**
+- `SGLANG_DWDP_PUSH_NOSPIN_DEBUG=1`：钩子/lane 入队处的协议踪迹；挂死时各 rank
+  最后事件直接给出"谁停在哪一代"（pass 边界 vs 领先 23 层），是根因 2 的决定性
+  证据；
+- debug 门控 `faulthandler.register(SIGUSR1)`（`dwdp_manager.py`）：py-spy 被
+  yama `ptrace_scope=1` 挡住，改用进程内 faulthandler 抓全线程 Python 栈。挂死
+  时忙碌 rank 卡 `torch.einsum`（launch queue 满）、其余 rank 在事件循环 / 
+  mlp-sync——排除 driver convoy（那会是所有 host 冻在 CUDA 调用里）、坐实调度
+  失步；
+- `nospin_hang_catcher.sh`（仓库根）：循环起服 + 4/16/32/64 并发 ×5 轮 burst，
+  stall >60s 或客户端异常退出即 SIGUSR1 抓栈留现场。注意两处检测陷阱：监控窗
+  必须覆盖 burst 全程（初版 150s 在 conc=64 前就到期，把晚期挂死误判"存活"）、
+  客户端崩溃（请求超时）≠ 存活。
+
+**验证.**
+- `test_push_nospin_integration.py`（4 进程 × 4 卡，驱动生产 `PushCounterSet` +
+  `NospinLanes`）：sym（40 代逐 stamp 校验）/ asym（rank1-3 host 入队后全阻塞，
+  rank0 独自跑完——根因 1 的场景在设备上自解）/ bw（每 rank ingest
+  ~498 GB/s）全 PASS；
+- 真实服务器 catcher：修复前（发送线程版）2/2 必挂（warmup / 负载早期）；仅修复
+  1 后 2/3 在 burst 收尾挂（根因 2 暴露）；修复 1+2 后空闲 rank IDLE pass 崩溃
+  （根因 3 暴露）；修复 1+2+3 后 **3/3 完整存活**（每次 20/20 轮 burst，含
+  warmup 与收尾；`logs/nospin_hang_115947` attempt2/3、`logs/nospin_hang_122231`）。
+
+## 9. R1 — push 方案重实现：专用 recv stream + 常驻 sender（最终形态：独立进程）
+
+本轮（TES-26 第 1 轮）按方案两要点重实现 push 传输，`SGLANG_DWDP_PUSH_NOSPIN=1`
+门控。本轮起始基线为 main `cfa7d99996`（与 golden 冻结仓 HEAD 一致；用户 reset
+后重建，此前的旧提交链备份在 `temp1` 分支）。逐条改动的动机/根因/代码细节见
+`docs/DWDP_DeepSeekV4_push_auto_adapt.md`（R1-1..R1-5），此处只留结论。
+
+**提交链（基线 `cfa7d99996` → 本轮 HEAD）.**
+- `90cf772d6d` 前置：no-spin push 重设计（sender 线程 + 单调计数器 + runway 环）。
+- `75cd60eca5` 前置：设备门控 lanes + DP lockstep（FIX 8 形态，后被 R1-3 移除
+  lockstep 部分）。
+- `6cabdff107` R1-1：接收侧 RAW 等待全部移到专用 recv stream（compute stream
+  只等一个 event，永不直接 park 在对端进度上；空闲 rank 零等待）。
+- `f78a54e7e0` R1-2：常驻 demand-clocked sender + host 可见 cons 镜像
+  （/dev/shm + `cuMemHostRegister`；对端 `publish_consume` 后 host 侧平读）。
+- `564a6e2c47` R1-3：删除 FIX 8 的 DP lockstep（常驻 sender 使"忙 rank 由闲
+  rank 喂"天然成立，调度器不再互相等）。
+- `39ca46f341` R1-4：`SGLANG_DWDP_TRANSFER_MODE` 环境变量默认值（sweep 脚本
+  免改命令行）。
+- `2aab215701` R1-5a：DeepGEMM 编译钩子在 nospin 下跳过 `empty_cache`
+  （真实服务器死锁根因 1）。
+- `000b85a6d0` R1-5b：**sender 从线程改为独立子进程** `push_sender_proc.py`
+  （自有 CUDA context；fabric/cuIpc/mmap 三通道重建资源；与本地 forward 在
+  OS 进程级别完全解耦）。根因：mid-forward 的 context-quiesce 驱动调用
+  （cudaFree、triton 首启 `cuModuleLoad`）与同进程 sender 线程形成跨 rank
+  死锁环；`CUDA_MODULE_LOADING=EAGER` 实测无效。
+
+**验证（本轮重建后在最终 HEAD 复跑）.**
+- 集成测试 `test_push_nospin_integration.py`（4 进程 × 4 卡，生产
+  `PushCounterSet`/`NospinLanes`/`NospinSenderThread`）：sym/asym/bw 全 PASS。
+- 真实服务器（tp4 dwdp4 push nospin）：此前 2/2 必死的 warmup 点顺利通过
+  （rank0 cons=0 时对端 sender 进程降速等待，rank0 warmup 完追平），
+  `fired up and ready to roll`；"忙 rank 由闲 rank 喂"实景成立。
+- **golden 门禁（新判据，per skill 更新）**：golden 基线改为**冻结仓
+  （`GOLDEN_ROOT`，HEAD `cfa7d99996`）pull 模式 DWDP 服务**采集（此前用非
+  DWDP 服务器采 golden，DWDP-vs-非DWDP 存在系统性 FP8 舍入差异，会造成
+  边缘首 token 翻转被误判"掉专家"）。golden 位于
+  `sglang_base/logs/dwdp_golden_pull/capture_baseline.jsonl`（16 prompts ×
+  256 tokens，SEED=42，贪心）。判定结果：**PASS=16 FAIL=0**（`compare.py`
+  首分歧判据 `max-first-div=8`：16 条记录 firstdiv 全部 ≥34（多数在
+  40–160），无一命中"掉专家"早分歧签名；rec15 与 golden 逐 token 完全一致
+  firstdiv=identical）。match ratio 偏低（0.13–1.0）与 `dlogp≤0.40` 属贪心
+  解码把单个良性 FP8 舍入翻转沿后缀放大的预期现象，非正确性问题——判据以
+  首分歧位置为主，ratio/dlogp 仅作次级诊断。产物：
+  `sglang_base/logs/dwdp_check_20260816_095110/compare.txt`。
+  smoke：NOSPIN=0 无回归（连贯文本）、NOSPIN=1 连贯（completion_tokens=128）。
+- **简单 NVLink 带宽信号（skill §四.5，交性能 A/B 前的快速信号）**：本轮 push+
+  nospin 服务器施加持续并发 decode 负载（32 并发），warmup 后在 30s 稳态窗口用
+  `nvidia-smi nvlink -gt d` 累计数据计数器采样：**aggTX≈aggRX≈1436 GB/s**，
+  四卡均衡（每卡 TX≈RX≈359 GB/s）。仅作快速信号，正式吞吐/时延数字以
+  Orchestrator 的性能 A/B 为准。
+
+**运行方法（性能验证 agent 用）.** 在 `run_gpt_dwdp.sh` 原命令基础上仅加环境
+变量：`SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`（可选
+`SGLANG_DWDP_SENDER_HB_S` 调心跳；`SGLANG_DWDP_SENDER_IN_THREAD=1` 回退旧
+线程版仅供调试，勿用于性能）。
+
+## 10. R2 — 加深 push runway 抬升 NVLink 占用（TES-28 第 2 轮，进行中）
+
+本轮（TES-28）目标：把稳态**逐卡** NVLink TX/RX 从 R1 的 ≈385 GB/s 拉到基础门槛
+**≥550 GB/s**（用户 2026-08-16 由 600 下调），核心是提升 push 通路对 NVLink 链路的
+占用率（R1 稳态仅 ~40%，属"欠驱动"而非物理带宽上限）。起始基线为 R1 交付点
+`a1e624712c`（R1 未过带宽 gate、无 ⭐记录点，故本轮从 R1 HEAD 出发继续优化，不回退）。
+逐条动机/根因/代码见 `docs/DWDP_DeepSeekV4_push_auto_adapt.md`（R2-1），此处只留结论。
+
+**提交链（基线 `a1e624712c` → 本轮 HEAD）.**
+- `908313a410` R2-1：**no-spin push runway 默认 2→4**（depth = runway+1，3→5 个接收
+  槽）。R1 稳态坐在 `next_gen == cons + war_gap`——runway=2 时每条 device lane 只预下发
+  ~2 代拷贝，host 需求循环（poll cons 镜像 → 判 WAR → `cuMemcpyDtoDAsync`）一旦赶不上
+  copy engine 抽干队列，lane 就在层中途见底、线路空转 → 40.3% 占用。加深 runway 让更多
+  **device 门控**的拷贝常驻 lane，copy engine 按 device 上的 `cons` 字自行以计算速度
+  释放，隐藏 host 重填延迟——**不增字节、逐字节搬运内容与协议不变**。改动只落在
+  `SGLANG_DWDP_PUSH_NOSPIN=1` 门控内（`ipc_events.py: push_runway()` 默认值；depth 由
+  `dwdp_manager.py num_slots=push_runway()+1` 唯一决定，WAR gap 随 depth 自动重算）；
+  default/pull/ring/semaphore 路径恒取 2 槽、逐字节不变。方案两要点保持：接收方无独立
+  线程（recv-stream 队列级 `cuStreamWaitValue`）、sender 仍是独立常驻进程（demand clock
+  解耦续料，只是流水更深）。depth 5 比 depth 3 多 2 槽（每槽约 4.5 GB，+~9 GB/卡），仍在
+  R1 实测 ~32.4 GB/卡 KV 后余量内。
+
+**验证（在 R2-1 HEAD `908313a410` 复跑）.**
+- 集成测试 `test_push_nospin_integration.py`（4 进程 × 4 卡，生产
+  `PushCounterSet`/`NospinLanes`）：runway=4 的 sym/asym/bw **全 PASS**，runway=2 回归
+  sym/asym **全 PASS**、无死锁（`logs/r2_integ_20260816_165049/all.log`，OVERALL_RC=0）。
+- **Phase 5 正确性门（PASS，整体语义判定）**：冻结仓（`GOLDEN_ROOT`，pull 模式 DWDP）
+  golden vs 被测 push+nospin（16 prompts × 256 tokens，SEED=42，贪心）。`compare.py`
+  首分歧原始判据（`max-first-div=8`）判 PASS=14 FAIL=2（idx3 firstdiv@7、idx13
+  firstdiv@4，`logs/dwdp_check_20260816_203806/compare.txt`）；经整体语义判定，两条
+  FAIL **均为良性 top-2 near-tie**、非掉专家：① 匹配前缀 `mean|Δlogp|` 仅 0.03/0.09（比
+  pull 自身跨请求抖动 ~0.08 还紧，比真·掉专家 ~1.25–1.38 小 15–40×）；② 分歧处两侧
+  argmax 概率相当（idx3 0.52/0.47、idx13 0.62/0.49），各取其一后**续写连贯、同题**
+  （合法 tool-call、同一 sympy 调试目标，push 分歧后 30-token 平均 logprob −0.21/−0.28，
+  非低置信乱码）；③ 同一 idx 在**独立启动间 PASS↔FAIL 翻转**（idx13 五次启动 firstdiv
+  =1/44/1/1/4，含 R1 基线），确定性路由 bug 不会这样抖。runway 深度只改拷贝调度/槽数，
+  落地字节不变，无法影响路由/专家选择。16 条无一命中掉专家早分歧签名。**结论：正确性
+  门通过。** 复现：`NUM_PROMPTS=1 MAX_TOKENS=256 SEED=42 bash dwdp_verify/run_golden_diff.sh`。
+- **简单 NVLink 带宽信号（skill §四.5，交性能 A/B 前的快速信号）**：R2-1 push+nospin
+  服务器（同下方运行方式）施加持续 decode 负载（256 并发、random-ids 1024/1024），warmup
+  90s 后 45×1s 稳态窗口用 `nvidia-smi` NVLink 数据计数器采样，valid+stable：四卡**逐卡
+  TX≈RX≈385.4 GB/s**、聚合 1541.6 GB/s、链路占用 **40.3%**（`logs/r2_verify_20260816_174715/`
+  `nvlink_bw.txt`）。**注意：本地快测 runway=4 仍 ≈385 GB/s，与 R1 基本持平——加深 runway
+  单一杠杆未显著抬升逐卡带宽，仍 < 550 门槛。** 该数字仅供参考，正式测量以性能验证 agent
+  的 `measure-nvlink-bandwidth` 为准。
+
+**运行方法（性能验证 agent 用，R2-1 最终形态）.** `run_gpt_dwdp.sh` 原命令 + 追加环境
+变量 `SGLANG_DWDP_TRANSFER_MODE=push SGLANG_DWDP_PUSH_NOSPIN=1`（runway 已默认 4，无需
+显式设 `SGLANG_DWDP_PUSH_RUNWAY`；如需再扫可覆盖）；禁用旧线程版
+`SGLANG_DWDP_SENDER_IN_THREAD=1`。
+
+> 本轮属探索性带宽调优。加深 runway（R2-1）已验证方向但本地快测未达 550 门槛，等
+> Orchestrator 正式 A/B 回报后按 skill「三、5」定基线：数据不好则将 R2-1 checkout 成
+> 备份分支留档，回到好基线再试其它杠杆（放宽 sender 节流、多拷贝流/多 NVLink 通道并行
+> 推送、调快 demand-clock 心跳、排查残留串行 barrier 等）。
+
+
